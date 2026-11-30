@@ -743,6 +743,7 @@ async def _book_quote(
             quote["deal_type"],
             quote["pricing"]["final_cpm"],
             currency=quote["pricing"].get("currency") or "USD",
+            guaranteed_impressions=(quote.get("terms") or {}).get("impressions"),
             seat_ids=wseat,
             advertiser_domains=wadomain,
         ),
