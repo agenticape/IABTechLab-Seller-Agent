@@ -1729,7 +1729,7 @@ async def push_deal_to_buyers(request: Any) -> dict[str, Any]:
     """Push a deal to one or more buyer endpoints via IAB Deals API v1.0."""
     from ..config import get_settings
     from ..storage.factory import get_storage
-    from .deals_api import DealsAPIService
+    from .deals_api import DealsAPIService, stored_deal_allow_lists
 
     settings = get_settings()
     service = DealsAPIService()
@@ -1754,6 +1754,7 @@ async def push_deal_to_buyers(request: Any) -> dict[str, Any]:
         or (stored_deal or {}).get("pricing", {}).get("final_cpm", 0)
     )
 
+    stored_seats, stored_domains = stored_deal_allow_lists(stored_deal)
     deal_obj = service.build_deal_object(
         deal_id=request.deal_id,
         deal_type=deal_type,
@@ -1762,7 +1763,8 @@ async def push_deal_to_buyers(request: Any) -> dict[str, Any]:
         impressions=request.impressions or (stored_deal or {}).get("impressions"),
         flight_start=request.flight_start or (stored_deal or {}).get("flight_start"),
         flight_end=request.flight_end or (stored_deal or {}).get("flight_end"),
-        buyer_seat_ids=request.buyer_seat_ids or (stored_deal or {}).get("buyer_seat_ids", []),
+        buyer_seat_ids=request.buyer_seat_ids or stored_seats,
+        advertiser_domains=stored_domains,
         seller_id=getattr(settings, "seller_organization_id", None),
         seller_domain=getattr(settings, "seller_domain", None),
     )
@@ -1901,6 +1903,7 @@ async def distribute_deal_via_ssp(request: Any) -> dict[str, Any]:
     from ..clients.ssp_base import SSPDealCreateRequest, SSPDealOutcomeUnknownError, SSPDealType
     from ..clients.ssp_factory import build_ssp_registry
     from ..storage.factory import get_storage
+    from .deals_api import stored_deal_allow_lists
 
     ssp_registry = build_ssp_registry()
     sync_registry = build_deal_sync_registry()
@@ -1968,7 +1971,7 @@ async def distribute_deal_via_ssp(request: Any) -> dict[str, Any]:
         name=request.name,
         advertiser=request.advertiser,
         cpm=request.cpm,
-        buyer_seat_ids=request.buyer_seat_ids or (stored_deal or {}).get("buyer_seat_ids", []),
+        buyer_seat_ids=request.buyer_seat_ids or stored_deal_allow_lists(stored_deal)[0],
         account_id=getattr(request, "account_id", None) or (stored_deal or {}).get("account_id"),
         start_date=request.start_date or (stored_deal or {}).get("flight_start"),
         end_date=request.end_date or (stored_deal or {}).get("flight_end"),
@@ -2344,6 +2347,7 @@ async def migrate_deal(
     same product in one update, and the old deal's PG volume is released.
     """
     from ..storage.factory import get_storage
+    from .deals_api import stored_deal_allow_lists
     from .quote_service import commit_pg_booking, pg_ledger_entry, release_pg_booking
 
     storage = await get_storage()
@@ -2376,6 +2380,7 @@ async def migrate_deal(
     # Build new deal from old deal + overrides
     now = datetime.utcnow()
     new_deal_id = f"DEMO-{uuid.uuid4().hex[:12].upper()}"
+    old_seats, old_domains = stored_deal_allow_lists(old_deal)
 
     new_deal = {
         "deal_id": new_deal_id,
@@ -2393,7 +2398,8 @@ async def migrate_deal(
         "flight_end": request.flight_end
         or old_deal.get("flight_end")
         or (now + timedelta(days=30)).strftime("%Y-%m-%d"),
-        "buyer_seat_ids": request.buyer_seat_ids or old_deal.get("buyer_seat_ids", []),
+        "buyer_seat_ids": request.buyer_seat_ids or old_seats,
+        "advertiser_domains": old_domains,
         # Lineage
         "parent_deal_id": deal_id,
         "migration_reason": request.reason,
