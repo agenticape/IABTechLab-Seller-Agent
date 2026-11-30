@@ -1436,10 +1436,11 @@ async def bulk_deal_operations(
     volume through the same ledger as ``book_deal`` (``catalog`` is used to
     re-check capacity when the quote holds none; the exact remaining volume
     is reported only when ``disclose_remaining``, for an API-keyed caller).
+    A cancel returns the deal's PG volume to capacity.
     """
     from ..models.quotes import DealBookingStatus, QuoteStatus
     from ..storage.factory import get_storage
-    from .quote_service import commit_pg_hold
+    from .quote_service import commit_pg_hold, release_pg_booking
 
     storage = await get_storage()
     results: list[dict[str, Any]] = []
@@ -1556,6 +1557,7 @@ async def bulk_deal_operations(
                 deal["cancelled_at"] = datetime.utcnow().isoformat() + "Z"
                 deal["cancel_reason"] = op.notes or "Cancelled via bulk operation"
                 await storage.set_deal(op.deal_id, deal)
+                await release_pg_booking(storage, deal)
 
                 results.append(_result(i, "cancel", True, deal_id=op.deal_id))
 
@@ -2284,6 +2286,20 @@ async def create_curated_deal(request: Any, catalog: dict[str, Any]) -> dict[str
     }
 
     storage = await get_storage()
+    if request.product_id and _normalize_deal_type_code(request.deal_type or "") == "PG":
+        from .quote_service import commit_pg_booking
+
+        # PG volume goes through the capacity ledger like every other PG
+        # booking. The route is keyless, so the remaining volume is not shown.
+        await commit_pg_booking(
+            storage,
+            product,
+            deal_id,
+            int(request.impressions or 0),
+            flight_start,
+            flight_end,
+            disclose_remaining=False,
+        )
     await storage.set_deal(deal_id, deal_data)
     await _emit_deal_created(deal_data, source="curated")
 
@@ -2314,9 +2330,21 @@ async def create_curated_deal(request: Any, catalog: dict[str, Any]) -> dict[str
 # =============================================================================
 
 
-async def migrate_deal(deal_id: str, request: Any) -> dict[str, Any]:
-    """Migrate (replace) an existing deal with a new one, keeping lineage."""
+async def migrate_deal(
+    deal_id: str,
+    request: Any,
+    catalog: Optional[dict[str, Any]] = None,
+    disclose_remaining: bool = False,
+) -> dict[str, Any]:
+    """Migrate (replace) an existing deal with a new one, keeping lineage.
+
+    A PG replacement commits its volume through the capacity ledger
+    (``catalog`` defaults to the static catalog; the exact remaining volume
+    only when ``disclose_remaining``), replacing the old deal's entry on the
+    same product in one update, and the old deal's PG volume is released.
+    """
     from ..storage.factory import get_storage
+    from .quote_service import commit_pg_booking, pg_ledger_entry, release_pg_booking
 
     storage = await get_storage()
 
@@ -2375,6 +2403,29 @@ async def migrate_deal(deal_id: str, request: Any) -> dict[str, Any]:
         "created_at": now.isoformat() + "Z",
     }
 
+    old_entry = pg_ledger_entry(old_deal)
+    if _normalize_deal_type_code(str(new_deal["deal_type"] or "")) == "PG":
+        # A deal booked from a quote keeps its product and volume under
+        # product/terms, which the new deal record does not copy.
+        product_id = new_deal["product_id"] or (old_entry[0] if old_entry else None)
+        impressions = new_deal["impressions"] or (old_deal.get("terms") or {}).get("impressions")
+        if catalog is None:
+            from . import catalog_service
+
+            catalog = await catalog_service.get_static_product_catalog()
+        product = (catalog.get("products") or {}).get(product_id)
+        if product is not None:
+            await commit_pg_booking(
+                storage,
+                product,
+                new_deal_id,
+                int(impressions or 0),
+                new_deal["flight_start"],
+                new_deal["flight_end"],
+                disclose_remaining=disclose_remaining,
+                replaces=old_entry[1] if old_entry and old_entry[0] == product_id else None,
+            )
+
     await storage.set_deal(new_deal_id, new_deal)
 
     # Deprecate old deal
@@ -2383,6 +2434,7 @@ async def migrate_deal(deal_id: str, request: Any) -> dict[str, Any]:
     old_deal["deprecated_reason"] = request.reason or "Replaced by migration"
     old_deal["replacement_deal_id"] = new_deal_id
     await storage.set_deal(deal_id, old_deal)
+    await release_pg_booking(storage, old_deal)
     await _emit_deal_created(new_deal, source="migration")
 
     return {
@@ -2431,6 +2483,10 @@ async def deprecate_deal(deal_id: str, request: Any) -> dict[str, Any]:
         deal["replacement_deal_id"] = request.replacement_deal_id
 
     await storage.set_deal(deal_id, deal)
+    # A deprecated deal no longer delivers: its PG volume returns to capacity.
+    from .quote_service import release_pg_booking
+
+    await release_pg_booking(storage, deal)
 
     return {
         "deal_id": deal_id,
