@@ -58,12 +58,22 @@ def storage():
     return s
 
 
-async def _post(storage, identity=OWNER, proposal_id="prop-1", key_id="key-a"):
+def _catalog(floor_cpm=10.0):
+    from types import SimpleNamespace
+
+    return {"products": {"ctv-premium": SimpleNamespace(floor_cpm=floor_cpm)}}
+
+
+async def _post(storage, identity=OWNER, proposal_id="prop-1", key_id="key-a", floor_cpm=10.0):
     record = MagicMock(identity=identity, key_id=key_id) if identity else None
     app.dependency_overrides[_get_optional_api_key_record] = lambda: record
     try:
         with (
             patch("ad_seller.storage.factory.get_storage", return_value=storage),
+            patch(
+                "ad_seller.interfaces.api.deps.get_product_catalog",
+                new=AsyncMock(return_value=_catalog(floor_cpm)),
+            ),
             patch(
                 "ad_seller.flows.deal_generation_flow.DealGenerationFlow._od_register_deal",
                 new=AsyncMock(),
@@ -354,6 +364,10 @@ async def test_concurrent_calls_mint_one_deal(storage):
         with (
             patch("ad_seller.storage.factory.get_storage", return_value=storage),
             patch(
+                "ad_seller.interfaces.api.deps.get_product_catalog",
+                new=AsyncMock(return_value=_catalog()),
+            ),
+            patch(
                 "ad_seller.flows.deal_generation_flow.DealGenerationFlow._od_register_deal",
                 new=AsyncMock(),
             ),
@@ -390,6 +404,171 @@ async def test_approval_decision_updates_the_stored_proposal(storage, decision, 
         await _resume_proposal_flow(request, response)
 
     assert storage._store["proposal:prop-1"]["status"] == status
+
+
+async def test_approving_a_counter_recommendation_keeps_the_counter(storage):
+    """approve, /resume and POST /deals for a below-floor PG proposal held as a counter."""
+    from ad_seller.auth.dependencies import require_operator_key
+    from ad_seller.events.approval import ApprovalGate
+    from ad_seller.models.api_key import ApiKeyRole
+
+    counter_terms = {"price": 27.2, "impressions": 2_000_000}
+    approval = await ApprovalGate(storage).request_approval(
+        flow_id="flow-1",
+        flow_type="proposal_handling",
+        gate_name="proposal_decision",
+        context={"proposal_id": "prop-1", "recommendation": "counter"},
+        flow_state_snapshot={
+            "proposal_id": "prop-1",
+            "flow_id": "flow-1",
+            "flow_type": "proposal_handling",
+            "recommendation": "counter",
+            "counter_terms": counter_terms,
+            "status": "pending_approval",
+        },
+        proposal_id="prop-1",
+    )
+    storage._store["proposal:prop-1"] = _proposal(
+        status="pending_approval", price=25.0, approval_id=approval.approval_id
+    )
+    storage._store["negotiation:prop-1"] = {
+        "status": "active",
+        "rounds": [{"buyer_price": 25.0, "seller_price": 27.2}],
+    }
+
+    app.dependency_overrides[require_operator_key] = lambda: MagicMock(
+        key_id="key-op", role=ApiKeyRole.OPERATOR, identity=BuyerIdentity(agency_id="op")
+    )
+    try:
+        with (
+            patch("ad_seller.storage.factory.get_storage", return_value=storage),
+            patch("ad_seller.events.bus.get_event_bus", new=AsyncMock()),
+            patch("ad_seller.events.helpers.emit_event", new=AsyncMock()) as emitted,
+        ):
+            async with httpx.AsyncClient(
+                transport=ASGITransport(app=app), base_url="http://test"
+            ) as c:
+                decided = await c.post(
+                    f"/approvals/{approval.approval_id}/decide", json={"decision": "approve"}
+                )
+                resumed = await c.post(f"/approvals/{approval.approval_id}/resume")
+    finally:
+        app.dependency_overrides.clear()
+
+    assert decided.status_code == 200, decided.text
+    assert resumed.status_code == 200, resumed.text
+    body = resumed.json()
+    assert body["status"] == "counter_pending"
+    assert body["counter_terms"] == counter_terms
+    assert storage._store["proposal:prop-1"]["status"] == "counter_pending"
+    assert emitted.await_args.kwargs["event_type"].value == "proposal.countered"
+
+    refused = await _post(storage, floor_cpm=27.2)
+    assert refused.status_code == 409
+    assert refused.json()["detail"]["error"] == "proposal_not_accepted"
+    assert "deal" not in storage._store["proposal:prop-1"]
+
+    # The buyer accepts the counter in negotiation: the deal books at 27.20.
+    storage._store["negotiation:prop-1"]["status"] = "accepted"
+    booked = await _post(storage, floor_cpm=27.2)
+    assert booked.status_code == 200, booked.text
+    assert booked.json()["price"] == 27.2
+    assert booked.json()["openrtb_params"]["bidfloor"] == 27.2
+
+
+async def test_approving_an_accept_recommendation_still_accepts(storage):
+    from types import SimpleNamespace
+
+    from ad_seller.services.approval_service import _resume_proposal_flow
+
+    storage._store["proposal:prop-1"] = _proposal(status="pending_approval")
+    request = SimpleNamespace(
+        flow_state_snapshot={"proposal_id": "prop-1", "recommendation": "accept"},
+        approval_id="apr-1",
+    )
+    response = SimpleNamespace(decision="approve", decided_by="op", reason=None, modifications=None)
+    with (
+        patch("ad_seller.storage.factory.get_storage", return_value=storage),
+        patch("ad_seller.events.helpers.emit_event", new=AsyncMock()),
+    ):
+        result = await _resume_proposal_flow(request, response)
+
+    assert result["status"] == "accepted"
+    assert storage._store["proposal:prop-1"]["status"] == "approved"
+
+
+@pytest.mark.parametrize("status", ["accepted", "approved"])
+async def test_price_below_the_floor_is_refused_before_a_deal_is_created(storage, status):
+    # For example a counter recommendation approved before approve kept the counter.
+    storage._store["proposal:prop-1"] = _proposal(status=status, price=25.0)
+
+    resp = await _post(storage, floor_cpm=27.2)
+
+    assert resp.status_code == 422, resp.text
+    detail = resp.json()["detail"]
+    assert detail["error"] == "below_floor_price"
+    assert "27.2" not in str(detail)
+    assert "deal" not in storage._store["proposal:prop-1"]
+
+
+async def test_negotiated_price_below_the_floor_is_refused(storage):
+    storage._store["proposal:prop-1"] = _proposal(status="counter_pending", price=25.0)
+    storage._store["negotiation:prop-1"] = {
+        "status": "accepted",
+        "rounds": [{"buyer_price": 25.0, "seller_price": 26.0}],
+    }
+
+    resp = await _post(storage, floor_cpm=27.2)
+
+    assert resp.status_code == 422
+    assert "deal" not in storage._store["proposal:prop-1"]
+
+
+async def test_price_at_the_floor_books(storage):
+    storage._store["proposal:prop-1"] = _proposal(price=27.2)
+    resp = await _post(storage, floor_cpm=27.2)
+    assert resp.status_code == 200, resp.text
+
+
+async def test_product_missing_from_the_catalog_is_409(storage):
+    storage._store["proposal:prop-1"] = _proposal(product_id="retired-product")
+    resp = await _post(storage)
+    assert resp.status_code == 409
+    assert resp.json()["detail"]["error"] == "product_unavailable"
+
+
+async def test_deal_outputs_name_the_product_and_flight(storage):
+    storage._store["proposal:prop-1"] = _proposal()
+    record = MagicMock(identity=OWNER, key_id="key-a")
+    app.dependency_overrides[_get_optional_api_key_record] = lambda: record
+    try:
+        with (
+            patch("ad_seller.storage.factory.get_storage", return_value=storage),
+            patch(
+                "ad_seller.interfaces.api.deps.get_product_catalog",
+                new=AsyncMock(return_value=_catalog()),
+            ),
+            patch(
+                "ad_seller.flows.deal_generation_flow.DealGenerationFlow._od_register_deal",
+                new=AsyncMock(),
+            ),
+            patch("ad_seller.flows.deal_generation_flow.emit_event", new=AsyncMock()) as emitted,
+        ):
+            async with httpx.AsyncClient(
+                transport=ASGITransport(app=app), base_url="http://test"
+            ) as c:
+                resp = await c.post("/deals", json={"proposal_id": "prop-1"})
+    finally:
+        app.dependency_overrides.clear()
+
+    assert resp.status_code == 200, resp.text
+    terms = {"product_id": "ctv-premium", "flight_start": "2027-03-01", "flight_end": "2027-03-31"}
+    body = resp.json()
+    assert {k: body[k] for k in terms} == terms
+    cached = storage._store["proposal:prop-1"]["deal"]
+    assert {k: cached[k] for k in terms} == terms
+    payload = emitted.await_args.kwargs["payload"]
+    assert {k: payload[k] for k in terms} == terms
 
 
 async def test_deal_carries_the_callers_verified_allow_lists(storage):

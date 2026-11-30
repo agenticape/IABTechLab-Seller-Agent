@@ -37,6 +37,20 @@ All notable changes to the IAB Tech Lab Seller Agent are documented here.
   key, operator keys included; buyers resubmit them with `POST /proposals`.
   Concurrent calls for one proposal return one deal within a single worker
   process only.
+- Approving a `proposal_decision` approval whose recommendation is
+  `counter` now applies the counter: `/resume` returns `counter_pending`
+  with the counter terms, the proposal stays `counter_pending`, and
+  `proposal.countered` is emitted. It used to accept the buyer's original
+  offer, so legacy `POST /deals` could book a below-floor price. The
+  proposal books once the buyer accepts the counter in negotiation.
+- Legacy `POST /deals` refuses a proposal priced below the product's
+  `floor_cpm` (the floor the proposal evaluation uses) with 422
+  `below_floor_price` before any deal is created, including proposals
+  approved before the counter fix above. A product no longer in the
+  catalog returns 409 `product_unavailable`.
+- The legacy `POST /deals` response, the deal cached on the proposal and
+  the `deal.registered` payload now carry `product_id`, `flight_start` and
+  `flight_end`.
 - Index Exchange SSP connector rewritten against the real `/v3/deals` API
   (create, get, list, update, clone, troubleshoot, seat-ID to DSP
   resolution). Seat IDs that resolve to several DSPs pause for operator
