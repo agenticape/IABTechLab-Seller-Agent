@@ -711,3 +711,255 @@ class TestFromTemplateGate:
 
         assert booked["status"] == "confirmed", booked
         assert _deals(storage) == [f"deal:{booked['deal_id']}"]
+
+
+def _audience_plan(plan_id="sha256:synthetic-plan-a", primary_id="3-7"):
+    return {
+        "schema_version": "1",
+        "audience_plan_id": plan_id,
+        "primary": {
+            "type": "standard",
+            "identifier": primary_id,
+            "taxonomy": "iab-audience",
+            "version": "1.1",
+            "source": "explicit",
+            "confidence": None,
+            "compliance_context": None,
+        },
+        "constraints": [
+            {
+                "type": "contextual",
+                "identifier": "IAB1-2",
+                "taxonomy": "iab-content",
+                "version": "3.1",
+                "source": "resolved",
+                "confidence": 0.92,
+                "compliance_context": None,
+            }
+        ],
+        "extensions": [],
+        "exclusions": [],
+        "rationale": "Synthetic plan",
+    }
+
+
+async def _book_with_plan(client, storage, settings, plan, key):
+    body = {"idempotency_key": key, "quote_id": QUOTE_ID}
+    if plan is not None:
+        body["audience_plan"] = plan
+    with (
+        patch("ad_seller.storage.factory.get_storage", return_value=storage),
+        patch("ad_seller.config.get_settings", return_value=settings),
+        patch("ad_seller.events.helpers.emit_event", new_callable=AsyncMock),
+    ):
+        async with client as c:
+            return await c.post("/api/v1/deals", json=body)
+
+
+class TestAudiencePlanApproval:
+    async def test_approval_records_the_audience_selection(self, client, storage):
+        settings = _settings(approval_required_above_value=250_000)
+
+        held = await _book_with_plan(client, storage, settings, _audience_plan(), "idem-a1")
+
+        assert held.status_code == 202, held.text
+        audience = storage._store[f"approval:{held.json()['approval_id']}"]["context"]["terms"][
+            "audience"
+        ]
+        assert audience["audience_plan_id"] == "sha256:synthetic-plan-a"
+        assert audience["refs"]["primary"] == "standard:iab-audience@1.1:3-7"
+        assert audience["refs"]["constraints"] == ["contextual:iab-content@3.1:IAB1-2"]
+        assert "3-7 (standard, iab-audience 1.1)" in audience["summary"]
+
+    async def test_unchanged_audience_plan_books_after_approval(self, client, storage):
+        settings = _settings(approval_required_above_value=250_000)
+        held = (
+            await _book_with_plan(client, storage, settings, _audience_plan(), "idem-a1")
+        ).json()
+        await ApprovalGate(storage).submit_decision(held["approval_id"], "approve", "operator")
+
+        resp = await _book_with_plan(_fresh(client), storage, settings, _audience_plan(), "idem-a2")
+
+        assert resp.status_code == 200, resp.text
+        snapshot = resp.json()["audience_plan_snapshot"]
+        assert snapshot["audience_plan_id"] == "sha256:synthetic-plan-a"
+        assert snapshot["primary"]["identifier"] == "3-7"
+
+    @pytest.mark.parametrize(
+        "changed",
+        [
+            pytest.param(_audience_plan(primary_id="3-8"), id="same-plan-id-changed-ref"),
+            pytest.param(_audience_plan(plan_id="sha256:synthetic-plan-b"), id="other-plan-id"),
+            pytest.param(None, id="plan-dropped"),
+        ],
+    )
+    async def test_changed_audience_selection_needs_fresh_approval(self, client, storage, changed):
+        settings = _settings(approval_required_above_value=250_000)
+        held = (
+            await _book_with_plan(client, storage, settings, _audience_plan(), "idem-a1")
+        ).json()
+        await ApprovalGate(storage).submit_decision(held["approval_id"], "approve", "operator")
+
+        resp = await _book_with_plan(_fresh(client), storage, settings, changed, "idem-a2")
+
+        assert resp.status_code == 202, resp.text
+        assert resp.json()["approval_id"] != held["approval_id"]
+        assert _deals(storage) == []
+        assert storage._store[f"quote:{QUOTE_ID}"]["status"] == "available"
+
+
+def _frozen_utc(moment):
+    from ad_seller.services import deal_service
+
+    class _Frozen(datetime):
+        @classmethod
+        def utcnow(cls):
+            return moment
+
+    return patch.object(deal_service, "datetime", _Frozen)
+
+
+def _template_client_for(key_id):
+    from ad_seller.models.api_key import ApiKeyRole
+
+    app.dependency_overrides[_get_optional_api_key_record] = lambda: SimpleNamespace(
+        key_id=key_id,
+        role=ApiKeyRole.BUYER,
+        identity=BuyerIdentity(agency_id="agency-1", agency_name="Agency One"),
+    )
+    return lambda: httpx.AsyncClient(transport=ASGITransport(app=app), base_url="http://test")
+
+
+class TestTemplateFlightDates:
+    async def test_omitted_dates_book_the_approved_dates_across_a_utc_day_boundary(
+        self, template_client, storage
+    ):
+        settings = _settings(approval_required_above_value=1000)
+        with _frozen_utc(datetime(2027, 3, 10, 23, 50)):
+            held = await _template_rest(template_client, storage, settings)
+        assert held.status_code == 202, held.text
+        held = held.json()
+        assert (held["flight_start"], held["flight_end"]) == ("2027-03-10", "2027-04-09")
+        terms = storage._store[f"approval:{held['approval_id']}"]["context"]["terms"]
+        assert (terms["flight_start"], terms["flight_end"]) == ("2027-03-10", "2027-04-09")
+        await ApprovalGate(storage).submit_decision(held["approval_id"], "approve", "operator")
+
+        with _frozen_utc(datetime(2027, 3, 11, 0, 10)):
+            booked = await _template_rest(_template_client_for("k-reissued"), storage, settings)
+
+        assert booked.status_code == 201, booked.text
+        deal = booked.json()
+        assert (deal["flight_start"], deal["flight_end"]) == ("2027-03-10", "2027-04-09")
+        approval = storage._store[f"approval:{held['approval_id']}"]
+        assert approval["status"] == "consumed"
+        assert approval["deal_id"] == deal["deal_id"]
+        assert approval["context"]["terms"]["flight_start"] == "2027-03-10"
+
+    async def test_pending_resubmit_on_the_next_day_reuses_the_request(
+        self, template_client, storage
+    ):
+        settings = _settings(approval_required_above_value=1000)
+        with _frozen_utc(datetime(2027, 3, 10, 23, 50)):
+            first = (await _template_rest(template_client, storage, settings)).json()
+        with _frozen_utc(datetime(2027, 3, 11, 0, 10)):
+            second = (await _template_rest(template_client, storage, settings)).json()
+
+        assert second["approval_id"] == first["approval_id"]
+        assert second["flight_start"] == "2027-03-10"
+
+    async def test_resubmit_with_the_approved_dates_books_under_that_approval(
+        self, template_client, storage
+    ):
+        settings = _settings(approval_required_above_value=1000)
+        with _frozen_utc(datetime(2027, 3, 10, 23, 50)):
+            held = (await _template_rest(template_client, storage, settings)).json()
+        dated = {
+            **TEMPLATE_BODY,
+            "flight_start": held["flight_start"],
+            "flight_end": held["flight_end"],
+        }
+        with _frozen_utc(datetime(2027, 3, 11, 0, 5)):
+            pending = (await _template_rest(template_client, storage, settings, dated)).json()
+        assert pending["approval_id"] == held["approval_id"]
+        await ApprovalGate(storage).submit_decision(held["approval_id"], "approve", "operator")
+
+        with _frozen_utc(datetime(2027, 3, 11, 0, 10)):
+            booked = await _template_rest(template_client, storage, settings, dated)
+            undated = await _template_rest(template_client, storage, settings)
+            again = await _template_rest(template_client, storage, settings, dated)
+
+        assert booked.status_code == 201, booked.text
+        deal = booked.json()
+        assert (deal["flight_start"], deal["flight_end"]) == ("2027-03-10", "2027-04-09")
+        assert _deals(storage) == [f"deal:{deal['deal_id']}"]
+        assert storage._store[f"approval:{held['approval_id']}"]["status"] == "consumed"
+        # The approval is consumed: an undated re-submit is a new request
+        # (today's dates), and the same dated request again needs a new
+        # approval that names the deal it would repeat.
+        assert undated.status_code == 202
+        assert undated.json()["flight_start"] == "2027-03-11"
+        assert again.status_code == 202, again.text
+        repeat = storage._store[f"approval:{again.json()['approval_id']}"]["context"]
+        assert repeat["repeat_of"] == {
+            "approval_id": held["approval_id"],
+            "deal_id": deal["deal_id"],
+        }
+        assert "repeat_of" not in storage._store[f"approval:{held['approval_id']}"]["context"]
+
+    async def test_other_explicit_dates_leave_the_undated_approval_alone(
+        self, template_client, storage
+    ):
+        settings = _settings(approval_required_above_value=1000)
+        other = {**TEMPLATE_BODY, "flight_start": "2027-05-01", "flight_end": "2027-05-31"}
+        with _frozen_utc(datetime(2027, 3, 10, 12, 0)):
+            first = (await _template_rest(template_client, storage, settings)).json()
+            second = (await _template_rest(template_client, storage, settings, other)).json()
+            again = (await _template_rest(template_client, storage, settings)).json()
+
+        assert second["approval_id"] != first["approval_id"]
+        assert (second["flight_start"], second["flight_end"]) == ("2027-05-01", "2027-05-31")
+        assert again["approval_id"] == first["approval_id"]
+        assert again["flight_start"] == "2027-03-10"
+
+    async def test_omitted_dates_match_an_approval_for_todays_explicit_dates(
+        self, template_client, storage
+    ):
+        settings = _settings(approval_required_above_value=1000)
+        dated = {**TEMPLATE_BODY, "flight_start": "2027-03-10", "flight_end": "2027-04-09"}
+        with _frozen_utc(datetime(2027, 3, 10, 12, 0)):
+            held = (await _template_rest(template_client, storage, settings, dated)).json()
+            await ApprovalGate(storage).submit_decision(held["approval_id"], "approve", "operator")
+            booked = await _template_rest(template_client, storage, settings)
+
+        assert booked.status_code == 201, booked.text
+        assert _deals(storage) == [f"deal:{booked.json()['deal_id']}"]
+        assert storage._store[f"approval:{held['approval_id']}"]["status"] == "consumed"
+
+    @pytest.mark.parametrize(
+        "approved_body, resubmitted_body",
+        [
+            pytest.param(
+                {**TEMPLATE_BODY, "flight_start": "2027-03-10", "flight_end": "2027-04-09"},
+                {**TEMPLATE_BODY, "flight_start": "2027-03-11", "flight_end": "2027-04-09"},
+                id="explicit-start-changed",
+            ),
+            pytest.param(
+                TEMPLATE_BODY,
+                {**TEMPLATE_BODY, "flight_end": "2027-04-30"},
+                id="omitted-then-explicit-end",
+            ),
+        ],
+    )
+    async def test_changed_explicit_date_needs_fresh_approval(
+        self, template_client, storage, approved_body, resubmitted_body
+    ):
+        settings = _settings(approval_required_above_value=1000)
+        with _frozen_utc(datetime(2027, 3, 10, 12, 0)):
+            held = (await _template_rest(template_client, storage, settings, approved_body)).json()
+            await ApprovalGate(storage).submit_decision(held["approval_id"], "approve", "operator")
+            resp = await _template_rest(template_client, storage, settings, resubmitted_body)
+
+        assert resp.status_code == 202, resp.text
+        assert resp.json()["approval_id"] != held["approval_id"]
+        assert _deals(storage) == []
+        assert storage._store[f"approval:{held['approval_id']}"]["status"] == "approved"
