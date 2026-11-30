@@ -1,8 +1,9 @@
 # Review replies: upstream PRs #153–#160
 
 Paste-ready replies to the end-to-end reviews on IABTechLab/seller-agent
-#153–#159, a note for #160, the suggested merge order, and texts for the
-follow-up issues proposed in the replies. Nothing here has been posted.
+#153–#160, the suggested merge order, proposed PR description edits, and
+texts for the follow-up issues proposed in the replies. Nothing here has
+been posted. The latest round is at the end of the file.
 
 All branches are still based on upstream `main@eb40328`. The new commits sit
 on top of the reviewed heads (no history rewritten), except #160, which is
@@ -713,3 +714,299 @@ on top (no history rewritten). Full unit and integration suites pass, and
 > question for the maintainers, so I've left PA as it is on this branch.
 > It's tracked in #165
 > (https://github.com/IABTechLab/seller-agent/issues/165).
+
+---
+
+## Third round: #156, #157, #159 and #160
+
+Replies to jaanijuk on #156 and #157 and to Kishore-2572 on #159 and #160.
+#156, #157 and #159 have new commits on top of the reviewed heads (no
+history rewritten). #160 is stacked and was rebuilt: it now sits on #157's
+new head `0f404e3` (which contains the reviewed `4a25208`), merged with
+#158's own head `ecdcb41`. Its branch therefore carries #158's real commits
+instead of rebased copies, and the allow-list commit was re-applied on top.
+On every branch the full unit suite passes, `tests/integration/` passes
+(39 passed, 28 skipped), and `ruff check src/` and
+`ruff format --check src/ tests/` are clean. Each new test fails with its
+source change reverted.
+
+| PR | Branch | Reviewed head | New head | Unit tests |
+|---|---|---|---|---|
+| #156 | `upstream/quote-booking-approval-gate` | `a4bedc3` | `54aa4cb` | 1941 passed |
+| #157 | `upstream/legacy-deals-endpoint` | `4a25208` | `0f404e3` | 1931 passed |
+| #159 | `upstream/pg-quote-holds` | `6234cb1` | `78bad0a` | 1936 passed |
+| #160 | `upstream/deal-allow-lists` | `4e370e5` | `a68bf3e` (rebuilt) | 2001 passed |
+
+The suggested merge order above is unchanged. #160 no longer conflicts
+with #158.
+
+### #156
+
+> Thanks for the date-boundary run with two keys, and for following the
+> 202 body through to an explicit re-submit. That was a real gap: the 202
+> told the buyer the dates, and sending them back raised a second approval.
+> Fixed in `54aa4cb` (head now `54aa4cb`).
+>
+> 1. **Explicit dates that match a live approval are the same request.**
+>    Yes. A re-submit whose explicit dates equal the resolved dates of a
+>    pending or approved request, with the other terms unchanged, now
+>    waits on or books under that approval. It doesn't raise a second one.
+>    This works both ways. An undated re-submit still books an approval
+>    raised for today's explicit dates, and a date that differs from the
+>    approval's dates still raises a new request (202). Index keys for
+>    existing approvals are unchanged.
+> 2. **An intended second deal vs a retry.** One approval books one deal.
+>    After a template approval has booked, an identical request raises a
+>    new approval. Its `context.repeat_of` holds the `approval_id` and
+>    `deal_id` of the booking it repeats, so the operator sees it's a repeat
+>    and can reject a retry or approve an intended second deal. There's no
+>    new booking API. The buyer's re-submit is unchanged, and the operator
+>    decides with the existing approve and reject.
+>
+> Tests in `TestTemplateFlightDates`:
+> - `test_resubmit_with_the_approved_dates_books_under_that_approval`:
+>   undated request, approve, re-submit with the dates from the 202 body.
+>   It books once with no second approval. A further identical request
+>   raises a new approval carrying `repeat_of`.
+> - `test_other_explicit_dates_leave_the_undated_approval_alone`
+> - `test_omitted_dates_match_an_approval_for_todays_explicit_dates`
+>
+> `docs/guides/approval-rules.md` describes both rules. I checked this with
+> unit tests through the app routes, not in an end-to-end environment like
+> yours. I didn't change bulk create, the MCP tools or concurrent
+> re-submits beyond the existing per-request lock.
+
+### #157
+
+> Thanks for this run. You were right: `approve` on a `counter`
+> recommendation accepted the buyer's original offer, so the deal booked at
+> 25.00 under a 27.20 floor. Three commits (head now `0f404e3`):
+>
+> 1. **Approving a counter keeps the counter** (`b49891d`). In
+>    `_resume_proposal_flow`, `approve` applies the recommendation as the
+>    guide says. A `counter` recommendation now returns `counter_pending`
+>    with the counter terms, the stored proposal stays `counter_pending`, and
+>    `proposal.countered` is emitted. Approving an `accept` recommendation
+>    still accepts. The proposal books once the buyer accepts the counter in
+>    negotiation, so legacy `POST /deals` returns 409
+>    `proposal_not_accepted` until then. The approve row in the
+>    approval-rules table now spells this out.
+> 2. **The floor is enforced before a deal is created** (`dc73847`).
+>    Legacy `POST /deals` checks the price it is about to book (the
+>    negotiated price, or the proposal price) against the product's
+>    `floor_cpm`, the floor the proposal evaluation uses. The check runs
+>    after the ownership and acceptance checks and before
+>    `DealGenerationFlow` runs, so nothing is minted, cached on the proposal
+>    or registered. Below the floor, it returns 422 `below_floor_price`
+>    without disclosing the floor. This also covers proposals approved
+>    before the fix above. A product no longer in the catalog returns 409
+>    `product_unavailable`.
+> 3. **A test for the whole sequence:**
+>    `test_approving_a_counter_recommendation_keeps_the_counter` goes
+>    through the HTTP routes:
+>    - a PG proposal at 25.00 held with a `counter` recommendation at 27.20;
+>    - `decide` `approve`, then `/resume` (`counter_pending`, counter terms,
+>      `proposal.countered`);
+>    - `POST /deals` (409 `proposal_not_accepted`, no deal cached);
+>    - after the negotiation is accepted, `POST /deals` books at 27.20 with
+>      `bidfloor` 27.2.
+>
+>    Also new: `test_approving_an_accept_recommendation_still_accepts`,
+>    `test_price_below_the_floor_is_refused_before_a_deal_is_created` (for
+>    `accepted` and `approved`), `test_negotiated_price_below_the_floor_is_refused`,
+>    `test_price_at_the_floor_books` and
+>    `test_product_missing_from_the_catalog_is_409`.
+>
+> **Product and flight on the deal outputs** (`0f404e3`): the change was
+> small and in scope, so I added it. The `POST /deals` response, the deal
+> cached on the proposal and the `deal.registered` payload now carry
+> `product_id`, `flight_start` and `flight_end` (optional fields on
+> `DealResponse`). Test: `test_deal_outputs_name_the_product_and_flight`.
+> A standalone deal record is still #164.
+>
+> These are unit tests through the app routes with in-memory storage. I
+> didn't re-run your two environments or the OpenDirect stand-in.
+
+### #159
+
+> Thanks for reverting each part to check the tests, and for the three
+> open items. All three are addressed (head now `78bad0a`):
+>
+> 1. **The share limits stacking, not one large request** (`694b473`).
+>    `pg_hold_limit_exceeded` now applies only when the buyer already holds
+>    capacity on the product for an overlapping flight, and the new quote
+>    would take its holds past `PG_HOLD_MAX_BUYER_SHARE`. A buyer with
+>    nothing outstanding may quote any volume that fits. Your 7M of 12M and
+>    3M October cases now get 200. A single request is limited only by
+>    remaining capacity on every path: keyed quote, anonymous quote then
+>    keyed booking, from-template and bulk create. The message now says the
+>    buyer already holds capacity and that this quote would take them past
+>    the share. Tests:
+>    - `test_one_large_pg_request_on_an_empty_product_fits_at_the_default_share`,
+>      parametrized over `keyed_quote`,
+>      `anonymous_quote_then_keyed_booking` and `template`;
+>    - `test_the_share_stops_a_buyer_stacking_holds_after_a_large_quote`.
+> 2. **Curated and migrate go through the ledger** (`78bad0a`).
+>    - A curated PG deal commits through `commit_pg_booking`, so your 50M
+>      curated deal on the 5M product gets 409 `insufficient_avails`.
+>    - Migrating to a PG deal commits the replacement first. On the same
+>      product it replaces the old deal's entry in the same locked update,
+>      so a deal doesn't count against its own replacement, and nothing is
+>      written if the check fails. The old entry is released when the old
+>      deal is deprecated.
+>    - Migrating PG to PD releases the capacity.
+>
+>    Tests:
+>    - `test_curated_pg_deal_commits_through_the_ledger`
+>    - `test_curated_non_pg_deal_is_not_tracked`
+>    - `test_migrating_a_pg_deal_moves_its_capacity_to_the_replacement`
+>    - `test_migrating_past_capacity_is_refused_and_keeps_the_old_deal`
+>    - `test_migrating_a_quote_booked_deal_replaces_its_quote_entry`
+>    - `test_migrating_a_pg_deal_to_pd_releases_its_capacity`
+>
+>    Two paths are listed as known gaps in `docs/guides/configuration.md`
+>    rather than closed here:
+>    - **legacy `POST /deals`**: it mints demo PD terms on `main` and builds
+>      PG deals only once #157 lands, and the ledger code is in this PR.
+>    - **the AgentCore `create_deal` in-process fallback**: it doesn't store
+>      the deal, so there's nothing to cancel against.
+>
+>    I've drafted an issue for both (below) and will open it if you agree.
+> 3. **Cancel, deprecate and migrate release capacity** (`2c676c0`). Bulk
+>    `cancel` (REST and MCP) and `deprecate` remove the deal's ledger entry,
+>    keyed by its quote for quote-booked deals and by its deal ID otherwise.
+>    Migrate releases the old entry as above. Tests:
+>    - `test_cancelling_a_template_deal_releases_its_capacity`
+>    - `test_cancelling_a_quote_booked_deal_releases_its_capacity`
+>    - `test_deprecating_a_deal_releases_its_capacity`
+>    - `test_cancelling_a_non_pg_deal_leaves_the_ledger_alone`
+>
+> The earlier fixes and their tests are unchanged.
+>
+> Two things I noticed along the way, both unchanged here:
+> - The cancel, deprecate and curated routes are still unauthenticated on
+>   this branch; #153 covers that.
+> - MCP `migrate_deal` passes no catalog, so it checks against the static
+>   catalog.
+>
+> On the merge conflicts: the resolution with #153 and #156 keeps both
+> changes. Within the per-quote booking lock, the approval gate runs first,
+> then the ledger commit. Agreed on Product Owner sign-off.
+
+### #160
+
+> Thanks for testing both booking paths and the capture server. The push
+> result was the important one. Head now `a68bf3e`:
+>
+> 1. **Push, SSP distribution and migrate keep the lists** (`a68bf3e`).
+>    `stored_deal_allow_lists` reads a stored deal's top-level
+>    `buyer_seat_ids` / `advertiser_domains`, else `openrtb_params.wseat` /
+>    `wadomain`. That's the same read-side fallback #138 uses for price,
+>    rather than a second copy written at booking. On the three paths:
+>    - Push sends both lists.
+>    - SSP distribution sends the seats. Its create request has no
+>      advertiser-domain field, so `wadomain` doesn't reach SSPs; that's
+>      noted in the CHANGELOG.
+>    - Migrate copies both onto the replacement, so a later push of the
+>      replacement stays restricted.
+>
+>    A request's `buyer_seat_ids` still overrides the seats. Tests:
+>    - `test_push_keeps_a_booked_deals_allow_lists`
+>    - `test_push_seat_override_still_wins_and_keeps_domains`
+>    - `test_ssp_distribution_keeps_a_booked_deals_seats`
+>    - `test_migration_carries_the_allow_lists_to_the_replacement`
+>
+>    The 500 on `GET` for a deal migrated from a quote-booked deal is the
+>    `product_id` carry-over that #138 fixes. #138 and this branch will
+>    conflict in `push_deal_to_buyers` and `migrate_deal`, and the
+>    resolution keeps both helpers.
+> 2. **From-template and bulk-create:** they still store no
+>    `openrtb_params`, so their deals stay open. It's now in the CHANGELOG,
+>    I'll add a line to the description, and I've drafted a follow-up issue
+>    (below).
+>
+>    **The stack:** it's rebuilt on #157's new head `0f404e3` (which
+>    contains `4a25208`) merged with #158's own head `ecdcb41`. It carries
+>    #158's commits rather than copies, so it no longer conflicts with
+>    #158. The allow-list commit is re-applied as `2860fc5`; its only
+>    conflict was with #157's floor check, and both are kept. Your
+>    allow-list tests and the legacy-path case pass unchanged. The other
+>    conflicts you listed remain, so I'd still merge this last. Review
+>    `2860fc5` and `a68bf3e`; the rest is #157 and #158.
+
+### Proposed PR description edits (for the author to apply)
+
+**#156**: append to the paragraph that starts "A held booking returns":
+
+> A from-template re-submit that sends the dates of a pending or approved
+> request is the same request. One approval books one deal. A later
+> identical request raises a new approval whose `context.repeat_of` names
+> the booking it repeats.
+
+**#157**: append before "**Breaking:**":
+
+> Approving a `counter` recommendation keeps the counter
+> (`counter_pending`) instead of accepting the original offer. `POST /deals`
+> refuses a price below the product's `floor_cpm` with 422
+> `below_floor_price` before any deal is created. The response, the deal
+> cached on the proposal and `deal.registered` carry `product_id`,
+> `flight_start` and `flight_end`.
+
+**#159**: replace the "Known limits" paragraph with:
+
+> Every PG booking path commits through the ledger: quote booking, bulk
+> create, from-template, curated deals and migration. Cancel, deprecate and
+> migrate release capacity. `PG_HOLD_MAX_BUYER_SHARE` (default 0.5) limits
+> only stacked holds; a buyer with nothing outstanding may quote any volume
+> that fits.
+>
+> Known limits:
+> - The storage backend has no compare-and-set, so concurrent quotes
+>   across several worker processes can still race (#168).
+> - Avails ignore holds (#167).
+> - Legacy `POST /deals` and the AgentCore in-process `create_deal`
+>   fallback don't commit through the ledger yet.
+
+**#160**: replace the first paragraph's "review the last commit only" with:
+
+> review `2860fc5` (allow-lists) and `a68bf3e` (push, SSP distribution and
+> migrate keep the stored lists) only.
+
+and append before "Tests:":
+
+> Push, SSP distribution (seats only, since SSP create requests have no
+> domain field) and migration read the stored lists. Deals from
+> from-template and bulk create don't carry lists yet.
+
+### Follow-up issue texts (drafts, not filed)
+
+#### M. From-template and bulk-create deals carry no `wseat` / `wadomain`
+
+> `POST /api/v1/deals/from-template` and `POST /api/v1/deals/bulk` store no
+> `openrtb_params` and no allow-lists, so a deal booked with a key that has
+> `seat_id` / `seat_ids` / `advertiser_domains` stays open to any seat
+> (#152 fixed quote booking and legacy `POST /deals` only). Same on `main`.
+> Separately, `SSPDealCreateRequest` has no advertiser-domain field, so
+> SSP distribution can send seats but not `wadomain`.
+>
+> Proposed:
+> - stamp `verified_deal_allow_lists(buyer_context)` on both paths, as
+>   top-level `buyer_seat_ids` / `advertiser_domains`, which push, SSP and
+>   migrate already read;
+> - consider an optional domain list on the SSP create request.
+
+#### N. Two PG paths outside the capacity ledger
+
+> #159 commits quote booking, bulk create, from-template, curated deals and
+> migration through the PG ledger. Two paths remain:
+> - **legacy `POST /deals`**: builds PG deals from the caller's proposal
+>   once #128's terms fix (#157) lands, but doesn't call
+>   `commit_pg_booking`.
+> - **the AgentCore `create_deal` tool's in-process fallback**: builds a
+>   deal without storing it, so it can't be committed or released.
+>
+> Proposed:
+> - commit legacy `POST /deals` PG deals through `commit_pg_booking` before
+>   the deal is generated (409 `insufficient_avails`);
+> - for the AgentCore fallback, either route it through the stored booking
+>   path or refuse PG when the ledger is on.
