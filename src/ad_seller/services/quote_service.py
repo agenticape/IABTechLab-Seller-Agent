@@ -224,8 +224,9 @@ async def _reserve_pg_hold(
     product's ``maximum_impressions`` over an overlapping flight (see
     ``_overlapping``). Only a quote with a ``hold_owner``
     (an API-keyed buyer) places a hold: it lasts ``pg_hold_ttl_seconds``
-    and one owner may hold at most ``pg_hold_max_buyer_share`` of the cap
-    at once (409 ``pg_hold_limit_exceeded``). Anonymous quotes are checked
+    and an owner that already holds capacity may not stack holds past
+    ``pg_hold_max_buyer_share`` of the cap (409 ``pg_hold_limit_exceeded``);
+    its first hold is limited only by capacity. Anonymous quotes are checked
     but hold nothing. Products without a declared cap are not tracked.
     """
     from ..config import get_settings
@@ -248,17 +249,20 @@ async def _reserve_pg_hold(
             for e in overlapping.values()
             if e.get("state") == "held" and e.get("owner") == hold_owner
         )
-        if held_by_owner + impressions > settings.pg_hold_max_buyer_share * (
-            product.maximum_impressions
+        # The share limits stacking holds: a buyer with no outstanding hold
+        # may quote any volume that fits, as a single booking may book it.
+        if held_by_owner > 0 and held_by_owner + impressions > (
+            settings.pg_hold_max_buyer_share * product.maximum_impressions
         ):
             raise HTTPException(
                 status_code=409,
                 detail={
                     "error": "pg_hold_limit_exceeded",
                     "message": (
-                        "This buyer's outstanding PG quotes would hold more of "
-                        f"'{product.product_id}' than one buyer may hold at once. Book "
-                        "or let existing PG quotes lapse, or request fewer impressions."
+                        "This buyer's outstanding PG quotes already hold capacity on "
+                        f"'{product.product_id}', and this quote would take them past the "
+                        "share one buyer may hold at once. Book or let those quotes lapse, "
+                        "or request fewer impressions."
                     ),
                 },
             )
@@ -283,13 +287,16 @@ async def _commit_pg_entry(
     flight_end: Any,
     get_product: Callable[[], Awaitable[Any]],
     disclose_remaining: bool,
+    replaces: Optional[str] = None,
 ) -> None:
     """Record ``entry_id`` as booked PG volume until its flight ends.
 
     A live hold is converted as is. Without one (anonymous quote, lapsed
     or lost hold, or a booking that never had a quote) the volume is
     re-checked against the remaining capacity first and refused with 409
-    ``insufficient_avails`` if it no longer fits.
+    ``insufficient_avails`` if it no longer fits. ``replaces`` names an
+    entry on the same product that this booking supersedes (a migrated
+    deal): it is removed in the same update, and kept if the check fails.
     """
     try:
         until = datetime.fromisoformat(str(flight_end)) + timedelta(days=1)
@@ -298,10 +305,13 @@ async def _commit_pg_entry(
     key = _inventory_hold_key(product_id)
     async with _ledger_lock(product_id):
         ledger = _active_holds(await storage.get(key), datetime.utcnow())
+        replaced = ledger.pop(replaces, None) if replaces else None
         entry = ledger.get(entry_id)
         if entry is None:
             product = await get_product()
             if not _tracks_capacity(product):
+                if replaced is not None:
+                    await storage.set(key, ledger)
                 return
             entry = {"impressions": impressions}
             _check_pg_capacity(
@@ -372,8 +382,14 @@ async def commit_pg_booking(
     flight_start: Any,
     flight_end: Any,
     disclose_remaining: bool = False,
+    replaces: Optional[str] = None,
 ) -> None:
-    """Reserve and commit PG volume booked without a quote (from-template)."""
+    """Reserve and commit PG volume booked without a quote.
+
+    Used by from-template, curated and migrated deals. ``replaces`` is the
+    ledger entry of a deal this booking supersedes on the same product
+    (see ``_commit_pg_entry``).
+    """
     if not _tracks_capacity(product):
         return
 
@@ -389,7 +405,44 @@ async def commit_pg_booking(
         flight_end,
         _product,
         disclose_remaining,
+        replaces,
     )
+
+
+def pg_ledger_entry(deal: dict[str, Any]) -> Optional[tuple[str, str]]:
+    """``(product_id, entry_id)`` under which a stored deal's PG volume is booked.
+
+    A deal booked from a quote (``POST /api/v1/deals``, bulk create) is
+    recorded under its quote id; one booked without a quote (from-template,
+    curated, migrated) under its deal id. ``None`` when the deal names no
+    product.
+    """
+    product_id = deal.get("product_id") or (deal.get("product") or {}).get("product_id")
+    entry_id = deal.get("quote_id") or deal.get("deal_id")
+    if not product_id or not entry_id:
+        return None
+    return product_id, entry_id
+
+
+async def release_pg_booking(storage: Any, deal: dict[str, Any]) -> None:
+    """Return a cancelled, deprecated or replaced deal's PG volume to capacity.
+
+    Removes the deal's ledger entry (``pg_ledger_entry``), if any. Releasing
+    a deal with no entry (not PG, uncapped product, or already released) is
+    a no-op.
+    """
+    ref = pg_ledger_entry(deal)
+    if ref is None:
+        return
+    product_id, entry_id = ref
+    key = _inventory_hold_key(product_id)
+    async with _ledger_lock(product_id):
+        ledger = await storage.get(key)
+        if not isinstance(ledger, dict) or entry_id not in ledger:
+            return
+        ledger = _active_holds(ledger, datetime.utcnow())
+        ledger.pop(entry_id, None)
+        await storage.set(key, ledger)
 
 
 async def create_quote(

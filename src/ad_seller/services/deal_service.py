@@ -258,6 +258,49 @@ def _quote_booking_terms(quote: dict[str, Any]) -> tuple[float, int, float]:
     return final_cpm, impressions, final_cpm * impressions / 1000.0
 
 
+_AUDIENCE_ROLES = ("constraints", "extensions", "exclusions")
+
+
+def _audience_ref_key(ref: dict[str, Any]) -> str:
+    return (
+        f"{ref.get('type') or ''}:{ref.get('taxonomy') or ''}@{ref.get('version') or ''}:"
+        f"{ref.get('identifier') or ''}"
+    )
+
+
+def _audience_ref_label(ref: dict[str, Any]) -> str:
+    taxonomy = " ".join(str(p) for p in (ref.get("taxonomy"), ref.get("version")) if p)
+    detail = ", ".join(p for p in (ref.get("type"), taxonomy) if p)
+    return f"{ref.get('identifier') or '?'} ({detail})" if detail else ref.get("identifier") or "?"
+
+
+def _audience_booking_terms(plan: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:
+    """The audience selection a booking approval covers, or ``None`` without a plan.
+
+    Holds the plan id and every ref by role (type, taxonomy, version,
+    identifier), so a re-submit with the same plan id but a different
+    audience ref no longer matches the approved terms. Ref order within a
+    role does not matter; rationale, source and confidence are not part of
+    the selection. ``summary`` is the operator-readable form.
+    """
+    if not plan:
+        return None
+    primary = plan.get("primary") or None
+    refs: dict[str, Any] = {"primary": _audience_ref_key(primary) if primary else None}
+    labels = [f"primary {_audience_ref_label(primary)}"] if primary else []
+    for role in _AUDIENCE_ROLES:
+        role_refs = [r for r in plan.get(role) or [] if isinstance(r, dict)]
+        refs[role] = sorted(_audience_ref_key(r) for r in role_refs)
+        if role_refs:
+            labels.append(f"{role} " + ", ".join(sorted(map(_audience_ref_label, role_refs))))
+    plan_id = plan.get("audience_plan_id") or ""
+    return {
+        "audience_plan_id": plan_id,
+        "refs": refs,
+        "summary": f"Plan {plan_id or '(no id)'}: " + ("; ".join(labels) or "no audience refs"),
+    }
+
+
 def _booking_approval_required(gross_value: float, proposal_led: bool) -> bool:
     """Whether booking a quote must wait for a human approval.
 
@@ -356,6 +399,61 @@ async def _apply_booking_gate(
     return approval.approval_id, None
 
 
+def _template_fingerprint(base_terms: dict[str, Any], flight_start: Any, flight_end: Any) -> str:
+    request_terms = {**base_terms, "flight_start": flight_start, "flight_end": flight_end}
+    return hashlib.sha256(
+        json.dumps(request_terms, sort_keys=True, default=str).encode("utf-8")
+    ).hexdigest()[:32]
+
+
+async def _resolve_template_approval(
+    storage: Any,
+    base_terms: dict[str, Any],
+    sent: tuple[Optional[str], Optional[str]],
+    default: tuple[str, str],
+) -> tuple[str, str, str, Optional[dict[str, Any]]]:
+    """Pick the approval a from-template booking request belongs to.
+
+    ``base_terms`` are the priced terms without dates; ``sent`` are the
+    flight dates as sent and ``default`` the dates an omitted one resolves
+    to today. The request is indexed by its terms with the dates as sent,
+    but it also matches a live (pending or approved) approval raised from
+    the same terms with fewer dates sent, or with today's default dates
+    sent explicitly, when every date it sends equals that approval's
+    resolved date. So a buyer that copies the dates from the 202 body
+    re-submits the same request instead of raising a second approval.
+
+    Returns ``(fingerprint, flight_start, flight_end)``.
+    """
+    from ..events.approval import ApprovalGate
+    from ..events.models import ApprovalStatus
+
+    gate = ApprovalGate(storage)
+    resolved = (sent[0] or default[0], sent[1] or default[1])
+    starts = [sent[0], None] if sent[0] else [None, default[0]]
+    ends = [sent[1], None] if sent[1] else [None, default[1]]
+    for start in starts:
+        for end in ends:
+            fingerprint = _template_fingerprint(base_terms, start, end)
+            approval_id = await storage.get(f"approval_index:template_booking:{fingerprint}")
+            approval = await gate.get_request(approval_id) if isinstance(approval_id, str) else None
+            if approval is None or approval.status not in (
+                ApprovalStatus.PENDING,
+                ApprovalStatus.APPROVED,
+            ):
+                continue
+            terms = approval.context.get("terms") or {}
+            dates = (terms.get("flight_start"), terms.get("flight_end"))
+            if all(s is None or s == d for s, d in zip(sent, dates)):
+                return fingerprint, dates[0] or resolved[0], dates[1] or resolved[1]
+    return _template_fingerprint(base_terms, *sent), resolved[0], resolved[1]
+
+
+def _template_booked_key(base_terms: dict[str, Any], flight_start: str, flight_end: str) -> str:
+    """Key recording the approved booking of these exact resolved terms."""
+    return f"template_booked:{_template_fingerprint(base_terms, flight_start, flight_end)}"
+
+
 async def _consume_approval(storage: Any, approval: Any, deal_id: str) -> None:
     from ..events.models import ApprovalStatus
 
@@ -365,7 +463,11 @@ async def _consume_approval(storage: Any, approval: Any, deal_id: str) -> None:
 
 
 async def _gate_quote_booking(
-    storage: Any, quote_id: str, quote: dict[str, Any], negotiation: Optional[dict[str, Any]]
+    storage: Any,
+    quote_id: str,
+    quote: dict[str, Any],
+    negotiation: Optional[dict[str, Any]],
+    audience_plan: Optional[dict[str, Any]] = None,
 ) -> Optional[dict[str, Any]]:
     """Hold a gated quote booking for approval.
 
@@ -375,6 +477,9 @@ async def _gate_quote_booking(
     after the decision. A rejected booking is a 409. An approval granted
     for different terms (the negotiated price moved after the decision)
     does not carry over: a fresh request is raised for the new terms.
+    The terms include the audience selection when the booking carries an
+    ``audience_plan`` (``_audience_booking_terms``), so changing the plan
+    after approval also needs a fresh approval.
 
     Every path that books a quote (``book_deal``, bulk create) shares the
     per-quote approval index, so an approval raised through one path is
@@ -389,11 +494,15 @@ async def _gate_quote_booking(
     if not _booking_approval_required(gross_value, proposal_led):
         return None
 
+    terms: dict[str, Any] = {"final_cpm": final_cpm, "impressions": impressions}
+    audience = _audience_booking_terms(audience_plan)
+    if audience is not None:
+        terms["audience"] = audience
     held_id, _approved = await _apply_booking_gate(
         storage,
         index_key=_booking_approval_key(quote_id),
         flow_id=f"booking-{quote_id}",
-        terms={"final_cpm": final_cpm, "impressions": impressions},
+        terms=terms,
         context={
             "quote_id": quote_id,
             "product_id": (quote.get("product") or {}).get("product_id"),
@@ -598,7 +707,9 @@ async def _book_quote(
 
     # Approval gate: the same human-in-the-loop rules POST /proposals
     # enforces, applied at the price actually being booked.
-    pending = await _gate_quote_booking(storage, request.quote_id, quote, negotiation)
+    pending = await _gate_quote_booking(
+        storage, request.quote_id, quote, negotiation, request.audience_plan
+    )
     if pending is not None:
         return pending
 
@@ -632,6 +743,7 @@ async def _book_quote(
             quote["deal_type"],
             quote["pricing"]["final_cpm"],
             currency=quote["pricing"].get("currency") or "USD",
+            guaranteed_impressions=(quote.get("terms") or {}).get("impressions"),
             seat_ids=wseat,
             advertiser_domains=wadomain,
         ),
@@ -845,7 +957,11 @@ async def _blocking_approval_status(storage: Any, proposal: dict[str, Any]) -> O
 
 
 async def generate_deal_from_proposal(
-    proposal_id: str, buyer_context: Any, api_key_id: Optional[str] = None
+    proposal_id: str,
+    buyer_context: Any,
+    api_key_id: Optional[str] = None,
+    *,
+    catalog: dict[str, Any],
 ) -> dict[str, Any]:
     """Generate a deal from a stored, accepted proposal (legacy ``POST /deals``).
 
@@ -863,17 +979,52 @@ async def generate_deal_from_proposal(
       negotiation): 409 ``proposal_not_accepted``. A pending, timed-out or
       rejected approval wins over an accepted negotiation.
 
+    - Priced below the product's ``floor_cpm`` in ``catalog`` (the floor the
+      proposal evaluation uses): 422 ``below_floor_price``, without the
+      floor. A product no longer in the catalog is 409 ``product_unavailable``.
+
     The deal carries the proposal's terms; an accepted negotiation's agreed
     price replaces the proposed price. A repeat call, including a concurrent
     one, returns the deal already generated for the proposal.
     """
     lock = _proposal_deal_locks.setdefault(proposal_id, asyncio.Lock())
     async with lock:
-        return await _generate_deal_from_proposal_locked(proposal_id, buyer_context, api_key_id)
+        return await _generate_deal_from_proposal_locked(
+            proposal_id, buyer_context, api_key_id, catalog
+        )
+
+
+def _refuse_below_floor(proposal: dict[str, Any], price: Any, catalog: dict[str, Any]) -> None:
+    """Refuse a legacy deal priced below the product's floor, before it is minted."""
+    product_id = proposal.get("product_id")
+    product = (catalog.get("products") or {}).get(product_id)
+    if product is None:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "error": "product_unavailable",
+                "message": f"Product '{product_id}' is not in the seller's catalog.",
+            },
+        )
+    floor = getattr(product, "floor_cpm", None)
+    if floor is not None and (price is None or float(price) < float(floor)):
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "error": "below_floor_price",
+                "message": (
+                    f"Proposal '{proposal.get('proposal_id')}' is priced below the seller's "
+                    "minimum for this product. Accept the seller's counter or negotiate a price."
+                ),
+            },
+        )
 
 
 async def _generate_deal_from_proposal_locked(
-    proposal_id: str, buyer_context: Any, api_key_id: Optional[str]
+    proposal_id: str,
+    buyer_context: Any,
+    api_key_id: Optional[str],
+    catalog: dict[str, Any],
 ) -> dict[str, Any]:
     from ..flows import DealGenerationFlow
     from ..storage.factory import get_storage
@@ -956,6 +1107,8 @@ async def _generate_deal_from_proposal_locked(
                 ),
             },
         )
+
+    _refuse_below_floor(proposal, price, catalog)
 
     from .deals_api import verified_deal_allow_lists
 
@@ -1077,38 +1230,57 @@ async def create_deal_from_template(
     now = datetime.utcnow()
     deal_id = f"DEMO-{uuid.uuid4().hex[:12].upper()}"
 
+    # Default flight when the request omits dates: starts today (UTC) for 30 days.
+    flight_start = request.flight_start or now.strftime("%Y-%m-%d")
+    flight_end = request.flight_end or (now + timedelta(days=30)).strftime("%Y-%m-%d")
+
     # Approval gate: the same rules quote booking applies, at the priced
     # terms. With no quote to hang the approval on, it is indexed by the
-    # terms themselves (buyer, product, deal type, CPM, volume, flight), so
-    # the buyer re-submitting the same request after approval books it.
+    # request itself (buyer, product, deal type, CPM, volume, and the flight
+    # dates as sent), so the buyer re-submitting the same request after
+    # approval books it. Omitted dates are resolved when the approval is
+    # raised and stored in its terms; a re-submit that still omits them, or
+    # sends exactly those dates, books the approved dates
+    # (_resolve_template_approval).
     approved = None
+    booked_key = None
     gross_value = final_cpm * (request.impressions or 0) / 1000.0
     if _booking_approval_required(gross_value, proposal_led=False):
-        terms = {
+        base_terms = {
             "buyer": buyer_context.get_pricing_key(),
             "product_id": request.product_id,
             "deal_type": deal_type_str,
             "final_cpm": final_cpm,
             "impressions": request.impressions,
-            "flight_start": request.flight_start,
-            "flight_end": request.flight_end,
         }
-        fingerprint = hashlib.sha256(
-            json.dumps(terms, sort_keys=True, default=str).encode("utf-8")
-        ).hexdigest()[:32]
-        async with _booking_lock(f"template:{fingerprint}"):
+        async with _booking_lock(f"template:{_template_fingerprint(base_terms, None, None)}"):
+            fingerprint, flight_start, flight_end = await _resolve_template_approval(
+                storage,
+                base_terms,
+                (request.flight_start, request.flight_end),
+                (flight_start, flight_end),
+            )
+            terms = {**base_terms, "flight_start": flight_start, "flight_end": flight_end}
+            booked_key = _template_booked_key(base_terms, flight_start, flight_end)
+            context = {
+                "quote_id": None,
+                "product_id": request.product_id,
+                "deal_type": deal_type_str,
+                "buyer_tier": buyer_context.effective_tier.value,
+                "gross_value": round(gross_value, 2),
+            }
+            # Identical terms already booked under an earlier approval: a
+            # fresh approval names that booking, so an operator can tell a
+            # retry from an intended second deal.
+            previous = await storage.get(booked_key)
+            if isinstance(previous, dict):
+                context["repeat_of"] = previous
             held_id, approved = await _apply_booking_gate(
                 storage,
                 index_key=f"approval_index:template_booking:{fingerprint}",
                 flow_id=f"template-booking-{fingerprint}",
                 terms=terms,
-                context={
-                    "quote_id": None,
-                    "product_id": request.product_id,
-                    "deal_type": deal_type_str,
-                    "buyer_tier": buyer_context.effective_tier.value,
-                    "gross_value": round(gross_value, 2),
-                },
+                context=context,
                 snapshot={"template_fingerprint": fingerprint},
                 rejected_message="The seller declined to book this deal.",
             )
@@ -1123,6 +1295,8 @@ async def create_deal_from_template(
                 "approval_id": held_id,
                 "product_id": request.product_id,
                 "deal_type": deal_type_str,
+                "flight_start": flight_start,
+                "flight_end": flight_end,
                 "message": (
                     "This deal requires seller approval. Re-submit the same request "
                     "once it is approved."
@@ -1130,9 +1304,6 @@ async def create_deal_from_template(
             }
 
     # Auto-book: generate deal directly (skip separate quote step)
-    flight_start = request.flight_start or now.strftime("%Y-%m-%d")
-    flight_end = request.flight_end or (now + timedelta(days=30)).strftime("%Y-%m-%d")
-
     deal_data = {
         "deal_id": deal_id,
         "deal_type": deal_type_str,
@@ -1180,6 +1351,8 @@ async def create_deal_from_template(
             approved.deal_id = ""
             await storage.set(f"approval:{approved.approval_id}", approved.model_dump(mode="json"))
         raise
+    if approved is not None and booked_key is not None:
+        await storage.set(booked_key, {"approval_id": approved.approval_id, "deal_id": deal_id})
     await _emit_deal_created(deal_data, source="template")
 
     return deal_data
@@ -1263,10 +1436,11 @@ async def bulk_deal_operations(
     volume through the same ledger as ``book_deal`` (``catalog`` is used to
     re-check capacity when the quote holds none; the exact remaining volume
     is reported only when ``disclose_remaining``, for an API-keyed caller).
+    A cancel returns the deal's PG volume to capacity.
     """
     from ..models.quotes import DealBookingStatus, QuoteStatus
     from ..storage.factory import get_storage
-    from .quote_service import commit_pg_hold
+    from .quote_service import commit_pg_hold, release_pg_booking
 
     storage = await get_storage()
     results: list[dict[str, Any]] = []
@@ -1383,6 +1557,7 @@ async def bulk_deal_operations(
                 deal["cancelled_at"] = datetime.utcnow().isoformat() + "Z"
                 deal["cancel_reason"] = op.notes or "Cancelled via bulk operation"
                 await storage.set_deal(op.deal_id, deal)
+                await release_pg_booking(storage, deal)
 
                 results.append(_result(i, "cancel", True, deal_id=op.deal_id))
 
@@ -1554,7 +1729,7 @@ async def push_deal_to_buyers(request: Any) -> dict[str, Any]:
     """Push a deal to one or more buyer endpoints via IAB Deals API v1.0."""
     from ..config import get_settings
     from ..storage.factory import get_storage
-    from .deals_api import DealsAPIService
+    from .deals_api import DealsAPIService, stored_deal_allow_lists
 
     settings = get_settings()
     service = DealsAPIService()
@@ -1579,6 +1754,7 @@ async def push_deal_to_buyers(request: Any) -> dict[str, Any]:
         or (stored_deal or {}).get("pricing", {}).get("final_cpm", 0)
     )
 
+    stored_seats, stored_domains = stored_deal_allow_lists(stored_deal)
     deal_obj = service.build_deal_object(
         deal_id=request.deal_id,
         deal_type=deal_type,
@@ -1587,7 +1763,8 @@ async def push_deal_to_buyers(request: Any) -> dict[str, Any]:
         impressions=request.impressions or (stored_deal or {}).get("impressions"),
         flight_start=request.flight_start or (stored_deal or {}).get("flight_start"),
         flight_end=request.flight_end or (stored_deal or {}).get("flight_end"),
-        buyer_seat_ids=request.buyer_seat_ids or (stored_deal or {}).get("buyer_seat_ids", []),
+        buyer_seat_ids=request.buyer_seat_ids or stored_seats,
+        advertiser_domains=stored_domains,
         seller_id=getattr(settings, "seller_organization_id", None),
         seller_domain=getattr(settings, "seller_domain", None),
     )
@@ -1726,6 +1903,7 @@ async def distribute_deal_via_ssp(request: Any) -> dict[str, Any]:
     from ..clients.ssp_base import SSPDealCreateRequest, SSPDealOutcomeUnknownError, SSPDealType
     from ..clients.ssp_factory import build_ssp_registry
     from ..storage.factory import get_storage
+    from .deals_api import stored_deal_allow_lists
 
     ssp_registry = build_ssp_registry()
     sync_registry = build_deal_sync_registry()
@@ -1793,7 +1971,7 @@ async def distribute_deal_via_ssp(request: Any) -> dict[str, Any]:
         name=request.name,
         advertiser=request.advertiser,
         cpm=request.cpm,
-        buyer_seat_ids=request.buyer_seat_ids or (stored_deal or {}).get("buyer_seat_ids", []),
+        buyer_seat_ids=request.buyer_seat_ids or stored_deal_allow_lists(stored_deal)[0],
         account_id=getattr(request, "account_id", None) or (stored_deal or {}).get("account_id"),
         start_date=request.start_date or (stored_deal or {}).get("flight_start"),
         end_date=request.end_date or (stored_deal or {}).get("flight_end"),
@@ -2111,6 +2289,20 @@ async def create_curated_deal(request: Any, catalog: dict[str, Any]) -> dict[str
     }
 
     storage = await get_storage()
+    if request.product_id and _normalize_deal_type_code(request.deal_type or "") == "PG":
+        from .quote_service import commit_pg_booking
+
+        # PG volume goes through the capacity ledger like every other PG
+        # booking. The route is keyless, so the remaining volume is not shown.
+        await commit_pg_booking(
+            storage,
+            product,
+            deal_id,
+            int(request.impressions or 0),
+            flight_start,
+            flight_end,
+            disclose_remaining=False,
+        )
     await storage.set_deal(deal_id, deal_data)
     await _emit_deal_created(deal_data, source="curated")
 
@@ -2141,9 +2333,22 @@ async def create_curated_deal(request: Any, catalog: dict[str, Any]) -> dict[str
 # =============================================================================
 
 
-async def migrate_deal(deal_id: str, request: Any) -> dict[str, Any]:
-    """Migrate (replace) an existing deal with a new one, keeping lineage."""
+async def migrate_deal(
+    deal_id: str,
+    request: Any,
+    catalog: Optional[dict[str, Any]] = None,
+    disclose_remaining: bool = False,
+) -> dict[str, Any]:
+    """Migrate (replace) an existing deal with a new one, keeping lineage.
+
+    A PG replacement commits its volume through the capacity ledger
+    (``catalog`` defaults to the static catalog; the exact remaining volume
+    only when ``disclose_remaining``), replacing the old deal's entry on the
+    same product in one update, and the old deal's PG volume is released.
+    """
     from ..storage.factory import get_storage
+    from .deals_api import stored_deal_allow_lists
+    from .quote_service import commit_pg_booking, pg_ledger_entry, release_pg_booking
 
     storage = await get_storage()
 
@@ -2175,6 +2380,7 @@ async def migrate_deal(deal_id: str, request: Any) -> dict[str, Any]:
     # Build new deal from old deal + overrides
     now = datetime.utcnow()
     new_deal_id = f"DEMO-{uuid.uuid4().hex[:12].upper()}"
+    old_seats, old_domains = stored_deal_allow_lists(old_deal)
 
     new_deal = {
         "deal_id": new_deal_id,
@@ -2192,7 +2398,8 @@ async def migrate_deal(deal_id: str, request: Any) -> dict[str, Any]:
         "flight_end": request.flight_end
         or old_deal.get("flight_end")
         or (now + timedelta(days=30)).strftime("%Y-%m-%d"),
-        "buyer_seat_ids": request.buyer_seat_ids or old_deal.get("buyer_seat_ids", []),
+        "buyer_seat_ids": request.buyer_seat_ids or old_seats,
+        "advertiser_domains": old_domains,
         # Lineage
         "parent_deal_id": deal_id,
         "migration_reason": request.reason,
@@ -2202,6 +2409,29 @@ async def migrate_deal(deal_id: str, request: Any) -> dict[str, Any]:
         "created_at": now.isoformat() + "Z",
     }
 
+    old_entry = pg_ledger_entry(old_deal)
+    if _normalize_deal_type_code(str(new_deal["deal_type"] or "")) == "PG":
+        # A deal booked from a quote keeps its product and volume under
+        # product/terms, which the new deal record does not copy.
+        product_id = new_deal["product_id"] or (old_entry[0] if old_entry else None)
+        impressions = new_deal["impressions"] or (old_deal.get("terms") or {}).get("impressions")
+        if catalog is None:
+            from . import catalog_service
+
+            catalog = await catalog_service.get_static_product_catalog()
+        product = (catalog.get("products") or {}).get(product_id)
+        if product is not None:
+            await commit_pg_booking(
+                storage,
+                product,
+                new_deal_id,
+                int(impressions or 0),
+                new_deal["flight_start"],
+                new_deal["flight_end"],
+                disclose_remaining=disclose_remaining,
+                replaces=old_entry[1] if old_entry and old_entry[0] == product_id else None,
+            )
+
     await storage.set_deal(new_deal_id, new_deal)
 
     # Deprecate old deal
@@ -2210,6 +2440,7 @@ async def migrate_deal(deal_id: str, request: Any) -> dict[str, Any]:
     old_deal["deprecated_reason"] = request.reason or "Replaced by migration"
     old_deal["replacement_deal_id"] = new_deal_id
     await storage.set_deal(deal_id, old_deal)
+    await release_pg_booking(storage, old_deal)
     await _emit_deal_created(new_deal, source="migration")
 
     return {
@@ -2258,6 +2489,10 @@ async def deprecate_deal(deal_id: str, request: Any) -> dict[str, Any]:
         deal["replacement_deal_id"] = request.replacement_deal_id
 
     await storage.set_deal(deal_id, deal)
+    # A deprecated deal no longer delivers: its PG volume returns to capacity.
+    from .quote_service import release_pg_booking
+
+    await release_pg_booking(storage, deal)
 
     return {
         "deal_id": deal_id,

@@ -141,7 +141,7 @@ Valid `decision` values:
 
 | Decision | Effect |
 |----------|--------|
-| `"approve"` | Accept the crew's recommendation as-is |
+| `"approve"` | Accept the crew's recommendation as-is: an `accept` recommendation accepts the proposal; a `counter` recommendation sends the counter terms and the proposal stays `counter_pending` until the buyer accepts the counter in negotiation |
 | `"reject"` | Reject the proposal outright |
 | `"counter"` | Modify terms before finalizing (use `modifications` field) |
 
@@ -206,7 +206,11 @@ threshold `POST /proposals` uses. A held booking answers HTTP 202 with
 operator decides (`POST /approvals/{id}/decide`), the buyer re-submits the
 booking: an approval for the same price and impressions books the deal, a
 rejection is a 409 `booking_rejected`, and an approval for different terms
-raises a new request. A `deal_booking` approval approves the terms as
+raises a new request. When the booking carries an `audience_plan`, the
+approved terms also hold the audience selection: the plan id, every audience
+ref by role (type, taxonomy, version, identifier) and a readable `summary`.
+A re-submit with any other selection, including the same plan id with a
+different audience ref, or no plan, raises a new request (202). A `deal_booking` approval approves the terms as
 requested: approving it with `modifications` is a 400
 `modifications_not_supported` (the approval stays pending). To change the
 terms, reject it and let the buyer re-quote or negotiate.
@@ -229,7 +233,22 @@ Every path that books a deal applies the same gate:
   tool: a held request answers 202 (the MCP tool returns the same body).
   The approval is tied to the priced terms (buyer, product, deal type, CPM,
   impressions and flight dates as sent); re-submitting the same request after
-  approval books one deal, and the approval is then consumed.
+  approval books one deal, and the approval is then consumed. When the
+  request omits `flight_start` or `flight_end`, the dates are resolved (today
+  in UTC, for 30 days) when the approval is raised, stored in its `terms` and
+  returned in the 202 body. A re-submit that still omits them books those
+  approved dates, even on a later UTC day. A re-submit that sends the
+  dates of a pending or approved request, for example copied from the 202
+  body, is the same request: it waits on or books under that approval and
+  does not raise a second one. A re-submit that changes a date raises a new
+  request (202). `buyer` is the pricing key, so another key with
+  the same identity (or another public-tier key) re-submits the same request.
+
+  One approval books one deal. A second deal on identical terms needs a new
+  request and a new approval, raised only after the first one has booked;
+  its `context.repeat_of` holds the `approval_id` and `deal_id` of the
+  booking it repeats, so an operator can reject a retry and approve an
+  intended second deal.
 
 Concurrent bookings of one quote (for example several buyer re-submits after
 an approval) mint exactly one deal; the others get a 409
