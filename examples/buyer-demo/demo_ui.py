@@ -68,6 +68,21 @@ REDACTED = "***REDACTED***"
 # ---------------------------------------------------------------------------
 
 
+# Seasonal look for the page (snow, Santa hats). DEMO_THEME=none turns it off;
+# a visitor can also add ?theme=none or ?theme=christmas to the URL.
+THEMES = ("christmas", "none")
+DEFAULT_THEME = "christmas"
+
+
+def _env_theme() -> str:
+    raw = os.environ.get("DEMO_THEME", "").strip().lower()
+    if not raw:
+        return DEFAULT_THEME
+    if raw in ("off", "false", "0"):
+        return "none"
+    return raw if raw in THEMES else "none"
+
+
 def _env_bool(name: str, default: bool) -> bool:
     raw = os.environ.get(name, "").strip().lower()
     if not raw:
@@ -97,6 +112,7 @@ class Settings:
     password: str = ""
     live_feed: bool = True
     trust_proxy: bool = False
+    theme: str = DEFAULT_THEME
 
 
 def settings_from_env(hosted: bool, host: str, port: int, open_browser: bool) -> Settings:
@@ -113,6 +129,7 @@ def settings_from_env(hosted: bool, host: str, port: int, open_browser: bool) ->
         password=os.environ.get("DEMO_UI_PASSWORD", ""),
         live_feed=_env_bool("DEMO_LIVE_FEED", True),
         trust_proxy=_env_bool("DEMO_TRUST_PROXY", hosted),
+        theme=_env_theme(),
     )
 
 
@@ -359,7 +376,15 @@ class DemoApp:
                 "window_seconds": self.settings.rate_limit_window,
             },
             "max_concurrent_runs": self.settings.max_concurrent_runs,
+            "theme": self.settings.theme,
         }
+
+    def page(self) -> bytes:
+        """ui.html with the configured theme on <html>, so it applies before any script runs."""
+        theme = self.settings.theme if self.settings.theme in THEMES else "none"
+        return PAGE.read_bytes().replace(
+            b'<html lang="en">', b'<html lang="en" data-theme="' + theme.encode() + b'">', 1
+        )
 
     def seller_version(self) -> dict:
         """The live seller's build identity, or ``version: None`` when it can't be read."""
@@ -665,7 +690,7 @@ def make_handler(app: DemoApp) -> type[BaseHTTPRequestHandler]:
             if not self._guard():
                 return
             if path == "/":
-                self._send(200, PAGE.read_bytes(), "text/html; charset=utf-8")
+                self._send(200, app.page(), "text/html; charset=utf-8")
             elif path.startswith("/static/"):
                 name = path[len("/static/") :]
                 ctype = STATIC_FILES.get(name)

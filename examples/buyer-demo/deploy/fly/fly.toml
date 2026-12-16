@@ -16,6 +16,8 @@ primary_region = "syd"
   DEMO_MAX_CONCURRENT_RUNS = "1"
   DEMO_MAX_QUEUED_RUNS = "10"
   DEMO_LIVE_FEED = "true"
+  # Seasonal look (snow, Santa hats). Set to "none" to turn it off.
+  DEMO_THEME = "christmas"
   # BUILD_UPSTREAM_MAIN_SHA / _DATE, BUILD_HEAD_SHA and BUILD_BRANCH (GET /version,
   # the build badge) come from `fly deploy --build-arg ...`; see DEPLOY.md.
 

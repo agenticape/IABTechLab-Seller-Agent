@@ -640,3 +640,44 @@ def test_page_has_build_badge_reading_version_endpoints(tmp_runs):
         )
     finally:
         srv.close()
+
+
+@pytest.mark.parametrize(
+    "raw,theme",
+    [
+        (None, "christmas"),
+        ("christmas", "christmas"),
+        ("none", "none"),
+        ("OFF", "none"),
+        ("halloween", "none"),
+    ],
+)
+def test_demo_theme_env_switch(monkeypatch, raw, theme):
+    if raw is None:
+        monkeypatch.delenv("DEMO_THEME", raising=False)
+    else:
+        monkeypatch.setenv("DEMO_THEME", raw)
+    assert demo_ui.settings_from_env(True, "0.0.0.0", 8080, False).theme == theme
+
+
+@pytest.mark.parametrize("theme", ["christmas", "none"])
+def test_page_carries_the_theme(tmp_runs, theme):
+    srv = Server(demo_ui.Settings(hosted=True, theme=theme))
+    try:
+        page = srv.request("GET", "/")[2]
+        assert f'<html lang="en" data-theme="{theme}">' in page
+        assert json.loads(srv.request("GET", "/api/config")[2])["theme"] == theme
+        assert page.count('class="xmas-only santa-hat"') == 2 and 'id="snow2d"' in page
+        assert 'get("theme")' in page and "theme: THEME" in page
+        assert "REDUCED_MOTION) return" in page
+        script = srv.request("GET", "/static/voxel_scene.js")[2]
+        assert "function makeSantaHat" in script and "function makeSnow" in script
+        assert "if (snow && !reducedMotion)" in script
+    finally:
+        srv.close()
+
+
+def test_snow_overlay_never_takes_clicks():
+    page = (Path(__file__).resolve().parents[1] / "ui.html").read_text(encoding="utf-8")
+    rule = page[page.index("body.mode-2d #snow2d {") :]
+    assert "pointer-events: none" in rule[: rule.index("}")]

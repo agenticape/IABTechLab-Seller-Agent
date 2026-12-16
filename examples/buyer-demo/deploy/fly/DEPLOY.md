@@ -156,7 +156,17 @@ Plain env (in `fly.toml` `[env]`; change there and redeploy):
 | `DEMO_MAX_QUEUED_RUNS` | `10` | Queue length before new runs get 503 |
 | `DEMO_LIVE_FEED` | `true` | Lets visitors tick "Watch live feed" to follow everyone's runs |
 | `DEMO_TRUST_PROXY` | `true` | Rate-limit by Fly's `Fly-Client-IP` header (set by the Fly proxy) |
+| `DEMO_THEME` | `christmas` | Seasonal look: falling snow over both views and Santa hats on both agents. `none` turns it off. Visitors can override it per page with `?theme=none` or `?theme=christmas` |
 | `PORT` | `8080` | Listen port inside the machine |
+
+### Turning the Christmas theme off
+
+Set `DEMO_THEME = "none"` in `fly.toml` and redeploy with the command from
+"Build identity" above. For a one-off without editing the file, add
+`--env DEMO_THEME=none` to that `fly deploy` command.
+
+The snow ignores clicks (the click-anywhere playback works through it) and
+holds still for visitors who ask for reduced motion.
 
 ## What the hosted page guards
 

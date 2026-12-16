@@ -9,6 +9,8 @@
 //   - phones (390x844 and 844x390, touch): no horizontal scroll, 44 px
 //     playback buttons, readable 3D bubbles, the bottom sheet and
 //     presenter mode;
+//   - the Christmas theme: 2D snow animates (still with reduced motion) and
+//     never takes a click, hats show, and ?theme=none turns it all off;
 //   - the build badge (both builds, Sydney date, commit links) stays on
 //     screen without covering the top bar or the playback bar.
 //
@@ -49,7 +51,7 @@ const step = (page) => page.evaluate(() => {
   return m ? Number(m[1]) : 0;
 });
 
-async function openPage(browser, { viewport, touch = false, view = "3d", timer = "4", reducedMotion } = {}) {
+async function openPage(browser, { viewport, touch = false, view = "3d", timer = "4", reducedMotion, query = "" } = {}) {
   const ctx = await browser.newContext({
     viewport, hasTouch: touch, isMobile: touch, deviceScaleFactor: touch ? 3 : 1, reducedMotion,
   });
@@ -60,7 +62,7 @@ async function openPage(browser, { viewport, touch = false, view = "3d", timer =
   const page = await ctx.newPage();
   page.errors = [];
   page.on("pageerror", (e) => page.errors.push(e.message));
-  await page.goto(URL);
+  await page.goto(URL + query);
   await page.waitForSelector("#scenario option", { state: "attached" });
   if (view === "3d") await page.waitForSelector("#scene3d canvas");
   return { ctx, page };
@@ -247,6 +249,53 @@ async function buildBadge(browser, name, { viewport, view = "3d", touch = false 
   return info.open;
 }
 
+const snowFrame = (page) => page.evaluate(() => document.getElementById("snow2d").toDataURL());
+
+async function christmas(browser) {
+  let { ctx, page } = await openPage(browser, { viewport: { width: 1280, height: 800 }, view: "2d", timer: "manual" });
+  const state = () => page.evaluate(() => ({
+    theme: document.documentElement.dataset.theme,
+    snow: getComputedStyle(document.getElementById("snow2d")).display,
+    clicks: getComputedStyle(document.getElementById("snow2d")).pointerEvents,
+    hats: [...document.querySelectorAll(".santa-hat")].filter((g) => g.getBoundingClientRect().width > 0).length,
+  }));
+  let st = await state();
+  check(st.theme === "christmas" && st.snow === "block" && st.clicks === "none" && st.hats === 2,
+    `christmas 2d: snow overlay on, click-through, two hats (${JSON.stringify(st)})`);
+  const a = await snowFrame(page); await sleep(400);
+  check(a !== (await snowFrame(page)), "christmas 2d: snow falls");
+  if (SHOTS) await page.screenshot({ path: path.join(SHOTS, "ui-christmas-2d.png") });
+  await startRun(page);
+  const box = await page.locator("#chat").boundingBox();
+  const x = box.x + box.width / 2, y = Math.min(box.y + box.height - 20, 800 - 120);
+  check(await page.evaluate(([px, py]) => document.elementFromPoint(px, py).id !== "snow2d", [x, y]), "christmas 2d: the snow is never the click target");
+  await page.mouse.click(x, y);
+  check((await step(page)) === 2, "christmas 2d: click-anywhere still advances through the snow");
+  check(page.errors.length === 0, `christmas 2d: no page errors ${page.errors.join(" | ")}`);
+  await ctx.close();
+
+  ({ ctx, page } = await openPage(browser, { viewport: { width: 1280, height: 800 }, view: "2d", reducedMotion: "reduce" }));
+  const b = await snowFrame(page); await sleep(500);
+  check(b === (await snowFrame(page)), "christmas 2d, reduced motion: snow is drawn but does not move");
+  await ctx.close();
+
+  ({ ctx, page } = await openPage(browser, { viewport: { width: 1600, height: 900 }, timer: "manual" }));
+  await sleep(800);
+  if (SHOTS) await page.screenshot({ path: path.join(SHOTS, "ui-christmas-3d.png") });
+  await startRun(page);
+  const canvas = await page.$("#scene3d canvas");
+  const cb = await canvas.boundingBox();
+  await page.mouse.click(cb.x + cb.width * 0.35, cb.y + cb.height * 0.6);
+  check((await step(page)) === 2, "christmas 3d: a background click still advances");
+  check(page.errors.length === 0, `christmas 3d: no page errors ${page.errors.join(" | ")}`);
+  await ctx.close();
+
+  ({ ctx, page } = await openPage(browser, { viewport: { width: 1280, height: 800 }, view: "2d", query: "?theme=none" }));
+  st = await state();
+  check(st.theme === "none" && st.snow === "none" && st.hats === 0, `?theme=none: no snow, no hats (${JSON.stringify(st)})`);
+  await ctx.close();
+}
+
 async function reducedMotion(browser) {
   const { ctx, page } = await openPage(browser, { viewport: { width: 1280, height: 800 }, timer: "2", reducedMotion: "reduce" });
   await startRun(page);
@@ -266,6 +315,7 @@ async function reducedMotion(browser) {
     await phone(browser, "portrait", { width: 390, height: 844 });
     await phone(browser, "landscape", { width: 844, height: 390 });
     await reducedMotion(browser);
+    await christmas(browser);
     const wideOpen = await buildBadge(browser, "badge-3d-wide", { viewport: { width: 1600, height: 900 } });
     check(wideOpen, "badge-3d-wide: badge starts expanded when there is room");
     await buildBadge(browser, "badge-3d-laptop", { viewport: { width: 1280, height: 800 } });

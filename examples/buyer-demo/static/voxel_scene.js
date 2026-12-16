@@ -61,6 +61,8 @@ const PAL = {
   plank: ["#a8824f", "#b58d58", "#9c7646"],
   leaves: ["#3f7d2a", "#4a8f33", "#356b23", "#58a03d"],
   gold: ["#f4c430", "#ffd84a", "#e2b021", "#ffe680"],
+  santaRed: ["#c8262b", "#b81f24", "#d83a3a", "#c22a2f"],
+  snow: ["#ffffff", "#f2f4f7", "#e6eaf0"],
 };
 
 function makeBlockTextures() {
@@ -324,8 +326,31 @@ function legTextures(s, seed) {
   return [leg, leg, top, sole, leg, leg];
 }
 
-function makeCharacter(kind) {
-  const s = SKINS[kind];
+// Santa hat in head-local units (the head is a 0.5 cube centred on its origin,
+// face +z is the front). Stacked boxes that narrow and droop backwards.
+function makeSantaHat(seed) {
+  const red = partMaterials(Array(6).fill(texture(8, 8, (c, r) => speckle(c, r, 8, 8, PAL.santaRed), seed)));
+  const white = partMaterials(Array(6).fill(texture(8, 8, (c, r) => speckle(c, r, 8, 8, PAL.snow), seed + 1)));
+  const hat = new THREE.Group();
+  const parts = [
+    [white, 0.58, 0.13, 0.58, 0, 0.27, 0],
+    [red, 0.48, 0.16, 0.48, 0, 0.405, -0.01],
+    [red, 0.36, 0.14, 0.36, 0, 0.555, -0.05],
+    [red, 0.24, 0.12, 0.26, 0, 0.67, -0.13],
+    [red, 0.16, 0.14, 0.18, 0, 0.64, -0.29],
+    [white, 0.15, 0.15, 0.15, 0, 0.56, -0.41],
+  ];
+  for (const [mats, w, h, d, x, y, z] of parts) {
+    const box = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), mats);
+    box.position.set(x, y, z);
+    hat.add(box);
+  }
+  return hat;
+}
+
+function makeCharacter(kind, festive = false) {
+  // The seller's own green cap would show under the Santa hat's brim.
+  const s = festive ? { ...SKINS[kind], hat: null } : SKINS[kind];
   const seed = kind === "buyer" ? 100 : 200;
   const root = new THREE.Group();
   const body = new THREE.Group();
@@ -341,6 +366,7 @@ function makeCharacter(kind) {
   torso.position.set(0, 1.125, 0);
   const head = mk(0.5, 0.5, 0.5, headTextures(s, seed + 20));
   head.position.set(0, 1.75, 0);
+  if (festive) head.add(makeSantaHat(seed + 50));
 
   const arm = (side, seedOff) => {
     const pivot = new THREE.Group();
@@ -470,18 +496,59 @@ function buildStall(scene, tex) {
 }
 
 // ---------------------------------------------------------------------------
+// Snow: square points (blocky, like the rest), one draw call
+// ---------------------------------------------------------------------------
+
+const SNOW_BOX = { x: 32, y: 16, z: 24, floor: -3 };
+
+function makeSnow(count) {
+  const r = rng(77);
+  const pos = new Float32Array(count * 3);
+  const speed = new Float32Array(count);
+  for (let i = 0; i < count; i++) {
+    pos[i * 3] = (r() - 0.5) * SNOW_BOX.x;
+    pos[i * 3 + 1] = SNOW_BOX.floor + r() * SNOW_BOX.y;
+    pos[i * 3 + 2] = (r() - 0.6) * SNOW_BOX.z;
+    speed[i] = 0.45 + r() * 0.55;
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute("position", new THREE.BufferAttribute(pos, 3));
+  const points = new THREE.Points(
+    geo,
+    new THREE.PointsMaterial({ color: 0xffffff, size: 0.12, transparent: true, opacity: 0.95, depthWrite: false }),
+  );
+  points.frustumCulled = false;
+  function update(t, dt) {
+    for (let i = 0; i < count; i++) {
+      const k = i * 3;
+      pos[k + 1] -= speed[i] * dt;
+      pos[k] += Math.sin(t * 0.6 + i) * 0.18 * dt;
+      if (pos[k + 1] < SNOW_BOX.floor) {
+        pos[k + 1] += SNOW_BOX.y;
+        pos[k] = (r() - 0.5) * SNOW_BOX.x;
+      }
+    }
+    geo.attributes.position.needsUpdate = true;
+  }
+  return { points, update };
+}
+
+// ---------------------------------------------------------------------------
 // The view
 // ---------------------------------------------------------------------------
 
-export function createVoxelView({ container, labels, getInsets, reducedMotion, isCompact }) {
+export function createVoxelView({ container, labels, getInsets, reducedMotion, isCompact, theme = "none" }) {
+  const festive = theme === "christmas";
   const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: "low-power" });
   renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
   container.prepend(renderer.domElement);
   renderer.domElement.className = "scene-canvas";
 
   const scene = new THREE.Scene();
-  scene.background = new THREE.Color(0x9fd3ff);
-  scene.fog = new THREE.Fog(0x9fd3ff, 45, 95);
+  // A deeper winter sky so white flakes read against it.
+  const sky = festive ? 0x6f9fcc : 0x9fd3ff;
+  scene.background = new THREE.Color(sky);
+  scene.fog = new THREE.Fog(sky, 45, 95);
   scene.add(new THREE.HemisphereLight(0xdff1ff, 0x5a4a3a, 1.2));
   const sun = new THREE.DirectionalLight(0xffffff, 1.6);
   sun.position.set(6, 12, 8);
@@ -512,10 +579,14 @@ export function createVoxelView({ container, labels, getInsets, reducedMotion, i
   }
   scene.add(clouds);
 
-  const buyer = makeCharacter("buyer");
+  // Reduced motion keeps the flakes where they are: still festive, nothing moves.
+  const snow = festive ? makeSnow(isCompact && isCompact() ? 450 : 900) : null;
+  if (snow) scene.add(snow.points);
+
+  const buyer = makeCharacter("buyer", festive);
   buyer.root.position.set(BUYER_X, GROUND, 0);
   buyer.root.rotation.y = Math.PI / 2;
-  const seller = makeCharacter("seller");
+  const seller = makeCharacter("seller", festive);
   seller.root.position.set(SELLER_X, GROUND, 0);
   seller.root.rotation.y = -Math.PI / 2;
   scene.add(buyer.root, seller.root);
@@ -571,8 +642,9 @@ export function createVoxelView({ container, labels, getInsets, reducedMotion, i
     const i = tracked.indexOf(entry);
     if (i >= 0) tracked.splice(i, 1);
   }
-  const buyerTag = label("nametag buyer", new THREE.Vector3(BUYER_X, GROUND + 2.35, 0), "Buyer agent");
-  label("nametag seller", new THREE.Vector3(SELLER_X, GROUND + 2.35, 0), "Seller agent");
+  const tagY = GROUND + (festive ? 2.95 : 2.35);
+  const buyerTag = label("nametag buyer", new THREE.Vector3(BUYER_X, tagY, 0), "Buyer agent");
+  label("nametag seller", new THREE.Vector3(SELLER_X, tagY, 0), "Seller agent");
   let buyerBubble = null;
   let sellerBubble = null;
   let tags = [];
@@ -691,6 +763,7 @@ export function createVoxelView({ container, labels, getInsets, reducedMotion, i
   const v = new THREE.Vector3();
   let running = false;
   let frameHandle = 0;
+  let lastT = 0;
 
   function arc(a, b, t, lift) {
     v.lerpVectors(a, b, t);
@@ -725,6 +798,9 @@ export function createVoxelView({ container, labels, getInsets, reducedMotion, i
     if (!running) return;
     frameHandle = requestAnimationFrame(frame);
     const t = clock.getElapsedTime();
+    const dt = Math.min(0.05, Math.max(0, t - lastT));
+    lastT = t;
+    if (snow && !reducedMotion) snow.update(t, dt);
 
     if (!reducedMotion && t - orbit.lastInput > 4) orbit.drift = Math.sin(t * 0.07) * 0.12;
     else orbit.drift *= 0.95;

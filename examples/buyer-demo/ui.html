@@ -178,6 +178,14 @@
   body.mode-3d .scene-hint { display: block; top: calc(var(--top-h, 200px) + 10px); }
   @media (max-width: 1400px) { body.mode-3d footer { display: none; } }
 
+  /* Seasonal theme (html[data-theme]): snow over the flat view, Santa hats. */
+  html[data-theme="christmas"] body.mode-3d #scene3d { background: #6f9fcc; }
+  .xmas-only, #snow2d { display: none; }
+  html[data-theme="christmas"] .xmas-only { display: inline; }
+  html[data-theme="christmas"] .xmas-hide { display: none; }
+  html[data-theme="christmas"] body.mode-2d #snow2d { display: block; position: fixed; inset: 0;
+    width: 100%; height: 100%; z-index: 2; pointer-events: none; }
+
   /* Build badge: which upstream main this demo and the live seller are built on. */
   #build-badge { position: fixed; z-index: 6; left: calc(12px + var(--sal)); bottom: calc(12px + var(--sab));
     max-width: min(300px, calc(100% - 24px)); font: 11px/1.45 var(--mono); color: #c9d2e3;
@@ -297,6 +305,7 @@
 </head>
 <body>
 <div id="scene3d" aria-hidden="true"><div id="labels3d"></div></div>
+<canvas id="snow2d" aria-hidden="true"></canvas>
 <div id="topbar">
 <div class="banner">
   Sandbox demo · mock inventory · mock buyers.
@@ -360,8 +369,14 @@
           <rect x="20" y="24" width="40" height="32" rx="10" fill="#4f8cff"/>
           <circle cx="32" cy="40" r="5" fill="#0f1420"/><circle cx="48" cy="40" r="5" fill="#0f1420"/>
           <rect x="33" y="49" width="14" height="3" rx="1.5" fill="#0f1420"/>
-          <line x1="40" y1="24" x2="40" y2="14" stroke="#4f8cff" stroke-width="3"/>
-          <circle cx="40" cy="12" r="4" fill="#9fc0ff"/>
+          <g class="xmas-hide"><line x1="40" y1="24" x2="40" y2="14" stroke="#4f8cff" stroke-width="3"/>
+          <circle cx="40" cy="12" r="4" fill="#9fc0ff"/></g>
+          <g class="xmas-only santa-hat">
+            <path d="M24 22 L31 10 L44 5 L55 9 L57 22 Z" fill="#d42a2a"/>
+            <path d="M44 5 L57 6 L62 13 L56 13 Z" fill="#b81f24"/>
+            <rect x="18" y="19" width="44" height="8" rx="4" fill="#f4f4f4"/>
+            <circle cx="62" cy="15" r="4.5" fill="#ffffff"/>
+          </g>
           <text x="40" y="72" text-anchor="middle" font-size="9" fill="#9fc0ff" font-family="sans-serif">BUY</text>
         </svg>
         <div class="name">Buyer agent</div>
@@ -374,7 +389,13 @@
           <rect x="18" y="22" width="44" height="34" rx="8" fill="#a46bff"/>
           <rect x="26" y="34" width="10" height="6" rx="2" fill="#0f1420"/><rect x="44" y="34" width="10" height="6" rx="2" fill="#0f1420"/>
           <path d="M30 48 Q40 54 50 48" stroke="#0f1420" stroke-width="3" fill="none"/>
-          <rect x="34" y="12" width="12" height="10" rx="2" fill="#d3b8ff"/>
+          <rect class="xmas-hide" x="34" y="12" width="12" height="10" rx="2" fill="#d3b8ff"/>
+          <g class="xmas-only santa-hat">
+            <path d="M22 20 L30 8 L44 3 L56 7 L58 20 Z" fill="#d42a2a"/>
+            <path d="M44 3 L58 4 L63 11 L57 11 Z" fill="#b81f24"/>
+            <rect x="16" y="17" width="48" height="8" rx="4" fill="#f4f4f4"/>
+            <circle cx="63" cy="13" r="4.5" fill="#ffffff"/>
+          </g>
           <text x="40" y="72" text-anchor="middle" font-size="9" fill="#d3b8ff" font-family="sans-serif">SELL</text>
         </svg>
         <div class="name">Seller agent</div>
@@ -421,10 +442,17 @@ const REDUCED_MOTION = window.matchMedia && window.matchMedia("(prefers-reduced-
 const COMPACT = window.matchMedia("(max-width: 760px), (max-height: 520px)");
 const COARSE = window.matchMedia("(pointer: coarse)");
 const TONE_TAG = { ok: "OK", counter: "COUNTER", pending: "PENDING", refused: "REFUSED" };
+const THEMES = ["christmas", "none"];
+const THEME = (() => {
+  let asked = null; try { asked = new URLSearchParams(location.search).get("theme"); } catch (e) {}
+  const set = document.documentElement.dataset.theme;
+  return THEMES.includes(asked) ? asked : THEMES.includes(set) ? set : "none";
+})();
+document.documentElement.dataset.theme = THEME;
 
 let config = null, source = null, runId = null, mode = "mine";
 let pendingBubbles = {};
-let view = "2d", voxel = null, voxelLoading = null, evHistory = [];
+let view = "2d", voxel = null, voxelLoading = null, evHistory = [], snow2d = null;
 const HISTORY_MAX = 400, CALLS_MAX = 40;
 
 function setStatus(text, cls) { const s = $("status"); s.textContent = text; s.className = "pill " + (cls || ""); }
@@ -589,7 +617,7 @@ function loadVoxel() {
   if (!voxelLoading) {
     voxelLoading = import("/static/voxel_scene.js").then((mod) => {
       voxel = mod.createVoxelView({ container: $("scene3d"), labels: $("labels3d"), getInsets: insets,
-        reducedMotion: REDUCED_MOTION, isCompact: () => COMPACT.matches });
+        reducedMotion: REDUCED_MOTION, isCompact: () => COMPACT.matches, theme: THEME });
       for (const ev of evHistory) voxel.onEvent(ev);
       voxel.finish();
       return voxel;
@@ -608,6 +636,7 @@ async function setView(next, remember = true) {
   document.body.classList.toggle("mode-3d", next === "3d");
   document.body.classList.toggle("mode-2d", next !== "3d");
   $("view-toggle").textContent = next === "3d" ? "View: blocky 3D" : "View: flat";
+  if (snow2d) snow2d.setActive(next !== "3d");
   if (remember) { try { localStorage.setItem(VIEW_KEY, next); } catch (e) {} }
   if (next !== "3d") { if (voxel) voxel.setActive(false); layout(); scrollChat(); return; }
   layout();
@@ -617,6 +646,51 @@ async function setView(next, remember = true) {
   } catch (e) {
     fallbackToFlat("The 3D view could not start in this browser, so the flat view is shown.");
   }
+}
+// Flat-view snow: a click-through canvas of small square flakes. With reduced
+// motion it is drawn once and never moves.
+function initSnow2d() {
+  if (THEME !== "christmas") return;
+  const canvas = $("snow2d"), ctx = canvas.getContext("2d");
+  if (!ctx) return;
+  let flakes = [], w = 0, h = 0, active = false, handle = 0, last = 0;
+  const flake = (anyHeight) => ({ x: Math.random() * w, y: anyHeight ? Math.random() * h : -6,
+    s: 1.5 + Math.random() * 2.5, v: 16 + Math.random() * 26, phase: Math.random() * 6.28, a: 0.35 + Math.random() * 0.45 });
+  function draw() {
+    ctx.clearRect(0, 0, w, h); ctx.fillStyle = "#ffffff";
+    for (const f of flakes) { ctx.globalAlpha = f.a; ctx.fillRect(f.x, f.y, f.s, f.s); }
+    ctx.globalAlpha = 1;
+  }
+  function size() {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    w = window.innerWidth; h = window.innerHeight;
+    canvas.width = Math.round(w * dpr); canvas.height = Math.round(h * dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    const n = Math.min(140, Math.round((w * h) / 9000));
+    while (flakes.length < n) flakes.push(flake(true));
+    flakes.length = n;
+    draw();
+  }
+  function tick(now) {
+    if (!active) return;
+    handle = requestAnimationFrame(tick);
+    const dt = Math.min(0.05, (now - (last || now)) / 1000); last = now;
+    const t = now / 1000;
+    for (const f of flakes) {
+      f.y += f.v * dt; f.x += Math.sin(t * 0.8 + f.phase) * 10 * dt;
+      if (f.y > h + 6) Object.assign(f, flake(false));
+    }
+    draw();
+  }
+  window.addEventListener("resize", size);
+  size();
+  snow2d = {
+    setActive(on) {
+      if (on === active || REDUCED_MOTION) return;
+      active = on; last = 0;
+      if (on) handle = requestAnimationFrame(tick); else cancelAnimationFrame(handle);
+    },
+  };
 }
 function initView() {
   let saved = null; try { saved = localStorage.getItem(VIEW_KEY); } catch (e) {}
@@ -946,7 +1020,7 @@ async function startRun() {
 }
 
 async function init() {
-  initTimer(); initAdvance(); initChrome(); initView(); renderBar(); initBuildBadge();
+  initTimer(); initAdvance(); initChrome(); initSnow2d(); initView(); renderBar(); initBuildBadge();
   const r = await fetch("/api/config", { credentials: "same-origin" }); config = await r.json();
   $("seller-url").textContent = config.seller_url;
   for (const [tier, has] of Object.entries(config.keys)) { $("key-chips").append(el("span", "chip" + (has ? " on" : ""), tier + (has ? " ✓" : " –"))); }
