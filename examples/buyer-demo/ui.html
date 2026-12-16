@@ -177,6 +177,21 @@
   body.mode-3d footer { bottom: calc(8px + var(--sab)); max-width: calc((100% - var(--side-w)) / 2 - 190px); }
   body.mode-3d .scene-hint { display: block; top: calc(var(--top-h, 200px) + 10px); }
   @media (max-width: 1400px) { body.mode-3d footer { display: none; } }
+
+  /* Build badge: which upstream main this demo and the live seller are built on. */
+  #build-badge { position: fixed; z-index: 6; left: calc(12px + var(--sal)); bottom: calc(12px + var(--sab));
+    max-width: min(300px, calc(100% - 24px)); font: 11px/1.45 var(--mono); color: #c9d2e3;
+    background: rgba(15, 20, 32, .90); border: 1px solid var(--line); border-radius: 8px; padding: 4px 8px; }
+  #build-badge.bb-raise { bottom: calc(20px + var(--sab) + var(--bar-h, 60px)); }
+  #build-badge summary { cursor: pointer; color: var(--muted); white-space: nowrap; overflow: hidden;
+    text-overflow: ellipsis; }
+  #build-badge[open] #bb-short { display: none; }
+  #build-badge .bb-h { margin-top: 4px; color: var(--text); font-weight: 700; }
+  #build-badge .bb-line { padding-left: 8px; overflow-wrap: anywhere; }
+  #build-badge .bb-k { color: var(--muted); }
+  #build-badge a { color: #a9c1ff; }
+  #build-badge .bb-unknown { color: var(--amber); }
+  body.mode-3d footer { bottom: calc(6px + var(--bb-top, 40px)); }
   @media (max-width: 1100px) { body.mode-3d .scene-hint { display: none; } }
   .label3d { position: absolute; left: 0; top: 0; will-change: transform; white-space: nowrap;
     font-size: 12px; line-height: 1.35; }
@@ -250,6 +265,8 @@
     #step-count { min-width: 0; padding: 0 4px; font-size: 13px; }
     #advance-hint { left: 50%; bottom: calc(76px + var(--sab)); }
     footer, .scene-hint, body.mode-3d footer, body.mode-3d .scene-hint { display: none; }
+    #build-badge { z-index: 5; left: auto; bottom: auto; right: calc(8px + var(--sar));
+      top: calc(var(--top-h, 120px) + 6px); max-width: min(280px, calc(100% - 16px)); padding: 2px 7px; }
     .label3d.bubble3d { font-size: 14px; max-width: min(240px, 46vw); padding: 6px 9px; }
     .label3d .meta3d { display: none; }
     .label3d.nametag { font-size: 11px; }
@@ -387,6 +404,13 @@
 </div>
 <div class="scene-hint">Drag to turn · scroll to zoom</div>
 <footer>agenticape sandbox · buyer demo for the IAB Tech Lab reference seller agent · mock data only</footer>
+<details id="build-badge" aria-label="Build">
+  <summary>build <span id="bb-short">…</span></summary>
+  <div class="bb-h" title="This page and the buyer agent behind it">Buyer demo</div>
+  <div id="bb-demo"><div class="bb-line">…</div></div>
+  <div class="bb-h" title="The seller agent this demo talks to">Live seller</div>
+  <div id="bb-seller"><div class="bb-line">…</div></div>
+</details>
 <script>
 "use strict";
 const $ = (id) => document.getElementById(id);
@@ -494,7 +518,71 @@ function insets() {
 }
 function layout() {
   document.body.style.setProperty("--top-h", $("topbar").getBoundingClientRect().height + "px");
+  placeBadge();
   if (voxel && view === "3d") voxel.resize();
+}
+
+// ---------------------------------------------------------------------------
+// Build badge: this demo's build (GET /version) and the live seller's
+// ---------------------------------------------------------------------------
+
+const BADGE_OPEN_ROOM = 300;
+let badgeTouched = false;
+const SYDNEY = (() => {
+  try {
+    return new Intl.DateTimeFormat("en-AU", { timeZone: "Australia/Sydney", day: "numeric", month: "short",
+      year: "numeric", hour: "2-digit", minute: "2-digit", hourCycle: "h23", timeZoneName: "short" });
+  } catch (e) { return null; }
+})();
+function sydneyTime(iso) {
+  const d = iso ? new Date(iso) : null;
+  if (!d || isNaN(d.getTime())) return null;
+  return SYDNEY ? SYDNEY.format(d) : d.toISOString();
+}
+function shortSha(sha) { return sha ? sha.slice(0, 7) : "unknown"; }
+function commitLink(sha, url, what) {
+  if (!sha) return el("span", "bb-unknown", "unknown");
+  let href = null;
+  try { const u = new URL(url); if (u.protocol === "https:") href = u.href; } catch (e) {}
+  if (!href) return el("span", null, shortSha(sha));
+  const a = el("a", null, shortSha(sha));
+  a.href = href; a.target = "_blank"; a.rel = "noopener noreferrer"; a.title = what + " " + sha;
+  return a;
+}
+function renderBuild(id, info) {
+  const box = $(id); box.replaceChildren();
+  if (!info || !(info.upstream_main_sha || info.head_sha)) { box.append(el("div", "bb-line bb-unknown", "unknown")); return; }
+  const main = el("div", "bb-line");
+  main.append(el("span", "bb-k", "main "), commitLink(info.upstream_main_sha, info.upstream_main_url, "IABTechLab/seller-agent main"));
+  const when = sydneyTime(info.upstream_main_date);
+  if (when) main.append(document.createTextNode(" · " + when));
+  const head = el("div", "bb-line");
+  head.append(el("span", "bb-k", "head "), commitLink(info.head_sha, info.head_url, "Branch head"));
+  if (info.branch) head.append(document.createTextNode(" · " + info.branch));
+  box.append(main, head);
+}
+function placeBadge() {
+  const badge = $("build-badge");
+  const bar = $("playbar").getBoundingClientRect();
+  if (!badgeTouched) badge.open = !COMPACT.matches && bar.left - 24 >= BADGE_OPEN_ROOM;
+  const room = bar.left - 12 - badge.getBoundingClientRect().left;
+  badge.classList.toggle("bb-raise", !COMPACT.matches && badge.getBoundingClientRect().width > room);
+  document.body.style.setProperty("--bar-h", bar.height + "px");
+  document.body.style.setProperty("--bb-top", Math.max(0, innerHeight - badge.getBoundingClientRect().top) + "px");
+}
+async function fetchJson(url) {
+  try { const r = await fetch(url, { credentials: "same-origin" }); return r.ok ? await r.json() : null; }
+  catch (e) { return null; }
+}
+async function initBuildBadge() {
+  $("build-badge").querySelector("summary").addEventListener("click", () => { badgeTouched = true; });
+  if (window.ResizeObserver) new ResizeObserver(placeBadge).observe($("build-badge"));
+  const [demo, seller] = await Promise.all([fetchJson("/version"), fetchJson("/api/seller-version")]);
+  const sellerInfo = seller && seller.version;
+  renderBuild("bb-demo", demo); renderBuild("bb-seller", sellerInfo);
+  $("bb-short").textContent = "demo " + shortSha(demo && (demo.head_sha || demo.upstream_main_sha))
+    + " · seller " + shortSha(sellerInfo && (sellerInfo.head_sha || sellerInfo.upstream_main_sha));
+  placeBadge();
 }
 function loadVoxel() {
   if (voxel) return Promise.resolve(voxel);
@@ -858,7 +946,7 @@ async function startRun() {
 }
 
 async function init() {
-  initTimer(); initAdvance(); initChrome(); initView(); renderBar();
+  initTimer(); initAdvance(); initChrome(); initView(); renderBar(); initBuildBadge();
   const r = await fetch("/api/config", { credentials: "same-origin" }); config = await r.json();
   $("seller-url").textContent = config.seller_url;
   for (const [tier, has] of Object.entries(config.keys)) { $("key-chips").append(el("span", "chip" + (has ? " on" : ""), tier + (has ? " ✓" : " –"))); }

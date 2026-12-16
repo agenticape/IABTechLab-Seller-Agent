@@ -261,7 +261,7 @@ def test_scrubber_and_browser_safe_strip_what_redact_missed():
 
 
 class Server:
-    def __init__(self, settings: demo_ui.Settings, run=None, keys=None):
+    def __init__(self, settings: demo_ui.Settings, run=None, keys=None, seller=fake_seller):
         settings.port = 0
         self.app = demo_ui.DemoApp(
             settings,
@@ -271,7 +271,7 @@ class Server:
             run or buyer_demo.run_scenarios,
             buyer_demo.SCENARIO_HELP,
             buyer_demo.SCENARIO_ORDER,
-            transport=httpx.MockTransport(fake_seller),
+            transport=httpx.MockTransport(seller),
         )
         self.httpd = demo_ui.build_server(self.app)
         settings.port = self.httpd.server_address[1]
@@ -487,5 +487,156 @@ def test_server_runs_at_full_speed_by_default(tmp_runs):
         assert demo_ui._clamp_pace(99) == demo_ui.PACE_MAX
         assert srv.request("POST", f"/api/runs/{run.run_id}/pace", {"pace": 1.5})[0] == 200
         assert run.pace == 1.5
+    finally:
+        srv.close()
+
+
+UPSTREAM_SHA = "06cd117" + "a" * 33
+HEAD_SHA = "52965c9" + "b" * 33
+BUILD_VARS = {
+    "BUILD_UPSTREAM_MAIN_SHA": UPSTREAM_SHA,
+    "BUILD_UPSTREAM_MAIN_DATE": "2026-12-15T09:12:00+00:00",
+    "BUILD_HEAD_SHA": HEAD_SHA,
+    "BUILD_BRANCH": "demo/buyer-demo",
+}
+
+
+@pytest.fixture
+def no_build_env(monkeypatch):
+    for name in demo_ui.BUILD_ENV.values():
+        monkeypatch.delenv(name, raising=False)
+    return monkeypatch
+
+
+def test_version_is_open_and_reports_build_env(tmp_runs, no_build_env):
+    for name, value in BUILD_VARS.items():
+        no_build_env.setenv(name, value)
+    srv = Server(demo_ui.Settings(hosted=True, password="s3cret-demo"))
+    try:
+        status, _, body = srv.request("GET", "/version")
+        assert status == 200
+        assert json.loads(body) == {
+            "upstream_main_sha": UPSTREAM_SHA,
+            "upstream_main_date": "2026-12-15T09:12:00+00:00",
+            "head_sha": HEAD_SHA,
+            "branch": "demo/buyer-demo",
+            "upstream_main_url": "https://github.com/IABTechLab/seller-agent/commit/"
+            + UPSTREAM_SHA,
+            "head_url": "https://github.com/agenticape/IABTechLab-Seller-Agent/commit/" + HEAD_SHA,
+        }
+        assert SECRET not in body and "s3cret-demo" not in body
+        assert srv.request("GET", "/api/seller-version")[0] == 401
+    finally:
+        srv.close()
+
+
+def test_version_without_env_or_with_bad_values_is_null(tmp_runs, no_build_env):
+    srv = Server(demo_ui.Settings(hosted=True))
+    try:
+        assert set(json.loads(srv.request("GET", "/version")[2]).values()) == {None}
+    finally:
+        srv.close()
+    no_build_env.setenv("BUILD_UPSTREAM_MAIN_SHA", "<script>alert(1)</script>")
+    no_build_env.setenv("BUILD_UPSTREAM_MAIN_DATE", "yesterday")
+    no_build_env.setenv("BUILD_HEAD_SHA", "javascript:alert(1)")
+    no_build_env.setenv("BUILD_BRANCH", "main; rm -rf /")
+    assert set(demo_ui.build_identity_from_env().values()) == {None}
+    no_build_env.setenv("BUILD_UPSTREAM_MAIN_DATE", "2026-12-15T09:12:00Z")
+    assert demo_ui.build_identity_from_env()["upstream_main_date"] == "2026-12-15T09:12:00+00:00"
+
+
+def seller_with_version(payload, status=200, seen=None):
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/version":
+            if seen is not None:
+                seen.append(request)
+            if isinstance(payload, Exception):
+                raise payload
+            return httpx.Response(status, json=payload)
+        return fake_seller(request)
+
+    return handler
+
+
+def test_seller_version_is_fetched_without_keys_and_cached(tmp_runs, no_build_env):
+    seen = []
+    reply = {key.lower().replace("build_", ""): value for key, value in BUILD_VARS.items()}
+    reply["branch"] = "fly-deploy"
+    srv = Server(demo_ui.Settings(hosted=True), seller=seller_with_version(reply, seen=seen))
+    try:
+        for _ in range(2):
+            status, _, body = srv.request("GET", "/api/seller-version")
+            assert status == 200
+        data = json.loads(body)
+        assert data["seller_url"] == "http://seller.test"
+        assert data["version"]["upstream_main_sha"] == UPSTREAM_SHA
+        assert data["version"]["head_sha"] == HEAD_SHA
+        assert data["version"]["branch"] == "fly-deploy"
+        assert data["version"]["head_url"].endswith("/commit/" + HEAD_SHA)
+        assert len(seen) == 1
+        assert "x-api-key" not in seen[0].headers and "authorization" not in seen[0].headers
+        assert SECRET not in body
+    finally:
+        srv.close()
+
+
+@pytest.mark.parametrize(
+    "payload,status",
+    [
+        ({"detail": "Not Found"}, 404),
+        ({}, 200),
+        (["not", "an", "object"], 200),
+        (httpx.ConnectError("seller down"), 200),
+    ],
+)
+def test_seller_version_unknown_when_missing_or_failing(tmp_runs, no_build_env, payload, status):
+    srv = Server(demo_ui.Settings(hosted=True), seller=seller_with_version(payload, status))
+    try:
+        status_code, _, body = srv.request("GET", "/api/seller-version")
+        assert status_code == 200
+        assert json.loads(body)["version"] is None
+    finally:
+        srv.close()
+
+
+def test_seller_version_keeps_only_validated_build_fields(tmp_runs, no_build_env):
+    hostile = {
+        "upstream_main_sha": UPSTREAM_SHA,
+        "upstream_main_date": "<img src=x onerror=alert(1)>",
+        "head_sha": "javascript:alert(1)",
+        "branch": "<b>x</b>",
+        "upstream_main_url": "javascript:alert(1)",
+        "head_url": "https://evil.example/",
+        "api_key": SECRET,
+    }
+    srv = Server(demo_ui.Settings(hosted=True), seller=seller_with_version(hostile))
+    try:
+        body = srv.request("GET", "/api/seller-version")[2]
+        version = json.loads(body)["version"]
+        assert version == {
+            "upstream_main_sha": UPSTREAM_SHA,
+            "upstream_main_date": None,
+            "head_sha": None,
+            "branch": None,
+            "upstream_main_url": "https://github.com/IABTechLab/seller-agent/commit/"
+            + UPSTREAM_SHA,
+            "head_url": None,
+        }
+        assert SECRET not in body and "evil" not in body and "javascript" not in body
+    finally:
+        srv.close()
+
+
+def test_page_has_build_badge_reading_version_endpoints(tmp_runs):
+    srv = Server(demo_ui.Settings(hosted=True))
+    try:
+        page = srv.request("GET", "/")[2]
+        assert 'id="build-badge"' in page and 'id="bb-demo"' in page and 'id="bb-seller"' in page
+        assert 'fetchJson("/version")' in page and 'fetchJson("/api/seller-version")' in page
+        assert '"Australia/Sydney"' in page
+        assert (
+            ".innerHTML"
+            not in page[page.index("function commitLink") : page.index("function placeBadge")]
+        )
     finally:
         srv.close()

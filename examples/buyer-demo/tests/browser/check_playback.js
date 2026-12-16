@@ -8,7 +8,9 @@
 //   - Space / Right Arrow advance, P pauses;
 //   - phones (390x844 and 844x390, touch): no horizontal scroll, 44 px
 //     playback buttons, readable 3D bubbles, the bottom sheet and
-//     presenter mode.
+//     presenter mode;
+//   - the build badge (both builds, Sydney date, commit links) stays on
+//     screen without covering the top bar or the playback bar.
 //
 //   cd tests/browser && npm install && npx playwright install chromium
 //   node check_playback.js            # SHOTS_DIR=../../docs to refresh screenshots
@@ -203,6 +205,48 @@ async function phone(browser, name, viewport) {
   await ctx.close();
 }
 
+async function buildBadge(browser, name, { viewport, view = "3d", touch = false }) {
+  const { ctx, page } = await openPage(browser, { viewport, view, touch, timer: "manual" });
+  await page.waitForFunction(() => !/…/.test(document.getElementById("bb-short").textContent));
+  const info = await page.evaluate(() => {
+    const rect = (id) => { const r = document.getElementById(id).getBoundingClientRect(); return { l: r.left, r: r.right, t: r.top, b: r.bottom }; };
+    const badge = document.getElementById("build-badge");
+    return {
+      open: badge.open, badge: rect("build-badge"), bar: rect("playbar"), top: rect("topbar"),
+      w: innerWidth, h: innerHeight, short: document.getElementById("bb-short").textContent,
+      demo: document.getElementById("bb-demo").textContent, seller: document.getElementById("bb-seller").textContent,
+      links: [...badge.querySelectorAll("a")].map((a) => [a.textContent, a.href, a.target, a.rel]),
+    };
+  });
+  const overlaps = (a, b) => a.l < b.r && b.l < a.r && a.t < b.b && b.t < a.b;
+  const onScreen = info.badge.l >= 0 && info.badge.r <= info.w && info.badge.t >= 0 && info.badge.b <= info.h;
+  check(onScreen, `${name}: build badge is on screen`);
+  check(!overlaps(info.badge, info.bar), `${name}: build badge does not cover the playback bar`);
+  check(!overlaps(info.badge, info.top), `${name}: build badge does not cover the top bar`);
+  check(info.short === "demo 89abcde · seller fedcba9", `${name}: collapsed badge names both builds (${info.short})`);
+  if (!info.open) await page.click("#build-badge summary");
+  await sleep(150);
+  const opened = await page.evaluate(() => ({
+    clear: (() => {
+      const a = document.getElementById("build-badge").getBoundingClientRect(), b = document.getElementById("playbar").getBoundingClientRect();
+      return !(a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom) && a.top >= 0;
+    })(),
+    demo: document.getElementById("bb-demo").textContent, seller: document.getElementById("bb-seller").textContent,
+    links: [...document.querySelectorAll("#build-badge a")].map((a) => [a.textContent, a.href, a.target, a.rel]),
+  }));
+  check(opened.clear, `${name}: expanded badge stays clear of the playback bar`);
+  check(/main 0a1b2c3 · 15 Dec 2026, 20:12 AEDT/.test(opened.demo) && /head 89abcde · demo\/buyer-demo/.test(opened.demo),
+    `${name}: demo build shows upstream main, Sydney date and head (${opened.demo})`);
+  check(/head fedcba9 · sandbox\/fly-deploy/.test(opened.seller), `${name}: live seller build is shown (${opened.seller})`);
+  check(opened.links.length === 4 && opened.links.every(([, href, target, rel]) =>
+    href.startsWith("https://github.com/") && /\/commit\/[0-9a-f]{40}$/.test(href) && target === "_blank" && rel.includes("noopener")),
+  `${name}: each SHA links to its GitHub commit in a new tab`);
+  if (SHOTS) await page.screenshot({ path: path.join(SHOTS, `ui-build-badge-${name}.png`) });
+  check(page.errors.length === 0, `${name}: no page errors ${page.errors.join(" | ")}`);
+  await ctx.close();
+  return info.open;
+}
+
 async function reducedMotion(browser) {
   const { ctx, page } = await openPage(browser, { viewport: { width: 1280, height: 800 }, timer: "2", reducedMotion: "reduce" });
   await startRun(page);
@@ -222,6 +266,12 @@ async function reducedMotion(browser) {
     await phone(browser, "portrait", { width: 390, height: 844 });
     await phone(browser, "landscape", { width: 844, height: 390 });
     await reducedMotion(browser);
+    const wideOpen = await buildBadge(browser, "badge-3d-wide", { viewport: { width: 1600, height: 900 } });
+    check(wideOpen, "badge-3d-wide: badge starts expanded when there is room");
+    await buildBadge(browser, "badge-3d-laptop", { viewport: { width: 1280, height: 800 } });
+    await buildBadge(browser, "badge-2d", { viewport: { width: 1280, height: 800 }, view: "2d" });
+    const phoneOpen = await buildBadge(browser, "badge-phone", { viewport: { width: 390, height: 844 }, touch: true });
+    check(!phoneOpen, "badge-phone: badge starts collapsed on a phone");
   } catch (e) {
     failures++;
     console.log("FAIL", e.stack || e);

@@ -26,12 +26,15 @@ import hmac
 import json
 import os
 import queue
+import re
 import secrets
 import sys
 import threading
 import time
 import webbrowser
+from collections.abc import Mapping
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -111,6 +114,71 @@ def settings_from_env(hosted: bool, host: str, port: int, open_browser: bool) ->
         live_feed=_env_bool("DEMO_LIVE_FEED", True),
         trust_proxy=_env_bool("DEMO_TRUST_PROXY", hosted),
     )
+
+
+# ---------------------------------------------------------------------------
+# Build identity (GET /version)
+# ---------------------------------------------------------------------------
+
+# Same variable names and JSON shape as the seller sandbox's GET /version
+# (sandbox/fly_server.py). Set at deploy time; see deploy/fly/DEPLOY.md.
+BUILD_ENV = {
+    "upstream_main_sha": "BUILD_UPSTREAM_MAIN_SHA",
+    "upstream_main_date": "BUILD_UPSTREAM_MAIN_DATE",
+    "head_sha": "BUILD_HEAD_SHA",
+    "branch": "BUILD_BRANCH",
+}
+UPSTREAM_COMMIT_URL = "https://github.com/IABTechLab/seller-agent/commit/"
+FORK_COMMIT_URL = "https://github.com/agenticape/IABTechLab-Seller-Agent/commit/"
+SELLER_VERSION_TTL = 60
+SELLER_VERSION_TIMEOUT = 3.0
+
+_SHA_RE = re.compile(r"[0-9a-f]{7,40}")
+_BRANCH_RE = re.compile(r"[A-Za-z0-9._/-]{1,100}")
+
+
+def _clean_sha(value: Any) -> Optional[str]:
+    text = value.strip().lower() if isinstance(value, str) else ""
+    return text if _SHA_RE.fullmatch(text) else None
+
+
+def _clean_date(value: Any) -> Optional[str]:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.isoformat()
+
+
+def _clean_branch(value: Any) -> Optional[str]:
+    text = value.strip() if isinstance(value, str) else ""
+    return text if _BRANCH_RE.fullmatch(text) else None
+
+
+def build_identity(values: Mapping[str, Any]) -> dict[str, Optional[str]]:
+    """Validated build fields plus commit links; ``None`` for anything missing or malformed.
+
+    Used for this server's own env and for the seller's reply, so nothing but
+    hex SHAs, an ISO date and a plain branch name ever reaches the page.
+    """
+    upstream = _clean_sha(values.get("upstream_main_sha"))
+    head = _clean_sha(values.get("head_sha"))
+    return {
+        "upstream_main_sha": upstream,
+        "upstream_main_date": _clean_date(values.get("upstream_main_date")),
+        "head_sha": head,
+        "branch": _clean_branch(values.get("branch")),
+        "upstream_main_url": UPSTREAM_COMMIT_URL + upstream if upstream else None,
+        "head_url": FORK_COMMIT_URL + head if head else None,
+    }
+
+
+def build_identity_from_env(env: Mapping[str, str] = os.environ) -> dict[str, Optional[str]]:
+    return build_identity({field_name: env.get(var) for field_name, var in BUILD_ENV.items()})
 
 
 # ---------------------------------------------------------------------------
@@ -254,6 +322,9 @@ class DemoApp:
         self.choices = list(scenario_order) + ["all"]
         self.printer = printer
         self.transport = transport
+        self.build = build_identity_from_env()
+        self._seller_version: Optional[tuple[float, Optional[dict]]] = None
+        self._seller_version_lock = threading.Lock()
         self.scrubber = Scrubber(keys.secrets())
         self.limiter = RateLimiter(settings.rate_limit_runs, settings.rate_limit_window)
         self.live = EventLog(maxlen=LIVE_BACKLOG)
@@ -289,6 +360,38 @@ class DemoApp:
             },
             "max_concurrent_runs": self.settings.max_concurrent_runs,
         }
+
+    def seller_version(self) -> dict:
+        """The live seller's build identity, or ``version: None`` when it can't be read."""
+        now = time.monotonic()
+        with self._seller_version_lock:
+            cached = self._seller_version
+        if cached is None or now - cached[0] >= SELLER_VERSION_TTL:
+            cached = (now, self._fetch_seller_version())
+            with self._seller_version_lock:
+                self._seller_version = cached
+        return {"seller_url": self.base_url, "version": cached[1]}
+
+    def _fetch_seller_version(self) -> Optional[dict]:
+        import httpx
+
+        # Deliberately no API key: GET /version is public on the seller.
+        try:
+            with httpx.Client(
+                transport=self.transport, timeout=SELLER_VERSION_TIMEOUT, follow_redirects=False
+            ) as client:
+                resp = client.get(
+                    self.base_url.rstrip("/") + "/version", headers={"Accept": "application/json"}
+                )
+            if resp.status_code != 200:
+                return None
+            data = resp.json()
+        except (httpx.HTTPError, ValueError):
+            return None
+        if not isinstance(data, dict):
+            return None
+        info = build_identity(data)
+        return info if any(info[name] for name in BUILD_ENV) else None
 
     def submit(self, scenario: Any, pace: Any, client_key: str) -> Run:
         if not isinstance(scenario, str) or scenario not in self.choices:
@@ -556,6 +659,9 @@ def make_handler(app: DemoApp) -> type[BaseHTTPRequestHandler]:
             if path == "/health":
                 self._json(200, {"status": "ok", "mode": app.config()["mode"]})
                 return
+            if path == "/version":
+                self._json(200, app.build)
+                return
             if not self._guard():
                 return
             if path == "/":
@@ -574,6 +680,8 @@ def make_handler(app: DemoApp) -> type[BaseHTTPRequestHandler]:
                 )
             elif path == "/api/config":
                 self._json(200, app.config())
+            elif path == "/api/seller-version":
+                self._json(200, app.seller_version())
             elif path == "/api/live/events":
                 if not settings.live_feed:
                     self._json(404, {"error": "live_feed_disabled"})

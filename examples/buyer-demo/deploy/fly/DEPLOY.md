@@ -60,12 +60,47 @@ The build context is this folder (`.`), so the paths in the command matter.
 `--ha=false` keeps a single machine: the run queue and the per-IP rate limit
 live in that machine's memory.
 
+### Build identity (the page's build badge)
+
+The page shows a small build badge (bottom-left; top-right on phones) with
+two lines: this demo's build and the live seller's. Each says which
+`IABTechLab/seller-agent` `main` commit the build is based on, that commit's
+date in Sydney time, and the deployed branch head. Every SHA links to its
+GitHub commit. The demo's values come from four build args, served at
+`GET /version`. The seller's come from the seller's own `GET /version`; when
+that is missing or fails, the badge says `unknown`.
+
+| Build arg / env | What |
+|---|---|
+| `BUILD_UPSTREAM_MAIN_SHA` | `git merge-base HEAD <upstream main>`: the upstream `main` commit this build contains |
+| `BUILD_UPSTREAM_MAIN_DATE` | That commit's committer date, ISO 8601 (`git show -s --format=%cI <sha>`) |
+| `BUILD_HEAD_SHA` | `git rev-parse HEAD` of the deployed branch |
+| `BUILD_BRANCH` | `git rev-parse --abbrev-ref HEAD` |
+
+To deploy with them, run this from this folder (`examples/buyer-demo`) on the
+branch you are deploying. It fetches upstream `main` by URL, so no extra
+remote is needed.
+
+```bash
+git fetch -q https://github.com/IABTechLab/seller-agent.git main && BASE=$(git merge-base HEAD FETCH_HEAD) && fly deploy . --config deploy/fly/fly.toml --dockerfile deploy/fly/Dockerfile --ha=false --build-arg BUILD_UPSTREAM_MAIN_SHA=$BASE --build-arg BUILD_UPSTREAM_MAIN_DATE=$(git show -s --format=%cI $BASE) --build-arg BUILD_HEAD_SHA=$(git rev-parse HEAD) --build-arg BUILD_BRANCH=$(git rev-parse --abbrev-ref HEAD)
+```
+
+```powershell
+git fetch -q https://github.com/IABTechLab/seller-agent.git main; $base = git merge-base HEAD FETCH_HEAD; fly deploy . --config deploy/fly/fly.toml --dockerfile deploy/fly/Dockerfile --ha=false --build-arg "BUILD_UPSTREAM_MAIN_SHA=$base" --build-arg "BUILD_UPSTREAM_MAIN_DATE=$(git show -s --format=%cI $base)" --build-arg "BUILD_HEAD_SHA=$(git rev-parse HEAD)" --build-arg "BUILD_BRANCH=$(git rev-parse --abbrev-ref HEAD)"
+```
+
+Push the branch before deploying, or the head link will 404. Uncommitted
+changes are deployed but not reflected in the SHA. The plain `fly deploy`
+above still works; the badge then says `unknown` for this demo.
+
 Check it:
 
 ```bash
 fly status --app iab-buyer-agenticape
 curl https://iab-buyer-agenticape.fly.dev/health
 # {"status": "ok", "mode": "hosted"}
+curl https://iab-buyer-agenticape.fly.dev/version
+# {"upstream_main_sha": "...", "upstream_main_date": "...", "head_sha": "...", "branch": "...", ...}
 ```
 
 ## 4. Custom domain
@@ -139,12 +174,18 @@ Plain env (in `fly.toml` `[env]`; change there and redeploy):
   again as text before they are streamed. `/api/config` reports only whether
   each tier has a key. The machine's log shows run lifecycle lines only.
 - `/health` is open (no auth) for the Fly health check.
+- `/version` is open too. It returns only the four build fields above (hex
+  SHAs, an ISO date, a branch name) and their GitHub commit links. The
+  seller's `/version` is fetched by the server without any API key, cached
+  for a minute, and re-validated field by field before it reaches the page,
+  which goes through the password like everything else (`/api/seller-version`).
 - Run logs (`runs/*.md`, `runs/*.json`) are written inside the machine and are
   lost when it stops. They are redacted the same way.
 
 ## Updating
 
-Pull `demo/buyer-demo`, then run the same `fly deploy` command. The image
+Pull `demo/buyer-demo`, then run the same `fly deploy` command (with the
+build args, so the badge stays current). The image
 copies `static/` (vendored three.js and the 3D scene) next to `ui.html`, so
 use the Dockerfile from the branch. Rotating a
 seller key is `fly secrets set ...` again; Fly restarts the machine.

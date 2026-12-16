@@ -16,6 +16,8 @@ primary_region = "syd"
   DEMO_MAX_CONCURRENT_RUNS = "1"
   DEMO_MAX_QUEUED_RUNS = "10"
   DEMO_LIVE_FEED = "true"
+  # BUILD_UPSTREAM_MAIN_SHA / _DATE, BUILD_HEAD_SHA and BUILD_BRANCH (GET /version,
+  # the build badge) come from `fly deploy --build-arg ...`; see DEPLOY.md.
 
 [http_service]
   internal_port = 8080
