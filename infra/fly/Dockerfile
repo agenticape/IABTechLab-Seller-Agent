@@ -68,5 +68,17 @@ ENV PATH="/app/.venv/bin:${PATH}" \
 
 EXPOSE 8080
 
+# Build identity for GET /version (sandbox/fly_server.py). Public commit
+# metadata only; empty means "unknown". Pass with `fly deploy --build-arg ...`
+# (docs/deploy-fly.md). Declared last so changing them only rebuilds this layer.
+ARG BUILD_UPSTREAM_MAIN_SHA=""
+ARG BUILD_UPSTREAM_MAIN_DATE=""
+ARG BUILD_HEAD_SHA=""
+ARG BUILD_BRANCH=""
+ENV BUILD_UPSTREAM_MAIN_SHA=$BUILD_UPSTREAM_MAIN_SHA \
+    BUILD_UPSTREAM_MAIN_DATE=$BUILD_UPSTREAM_MAIN_DATE \
+    BUILD_HEAD_SHA=$BUILD_HEAD_SHA \
+    BUILD_BRANCH=$BUILD_BRANCH
+
 ENTRYPOINT ["/app/infra/fly/entrypoint.sh"]
 CMD ["serve"]

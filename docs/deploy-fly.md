@@ -130,6 +130,45 @@ empty volume and SQLite file. The first build takes a few minutes (CrewAI's
 dependency tree is large). Later deploys reuse cached layers unless
 `uv.lock` changes.
 
+### Build identity (`GET /version`)
+
+`sandbox/fly_server.py` answers `GET /version` (public, read-only, no key)
+with which `IABTechLab/seller-agent` `main` commit the deployed code is based
+on, that commit's date, and the deployed branch head. The hosted buyer demo
+reads it for its build badge. It returns only these fields, each `null` when
+unset or malformed:
+
+```json
+{"upstream_main_sha": "<40-hex>", "upstream_main_date": "<ISO 8601>",
+ "head_sha": "<40-hex>", "branch": "<branch>",
+ "upstream_main_url": "https://github.com/IABTechLab/seller-agent/commit/<sha>",
+ "head_url": "https://github.com/agenticape/IABTechLab-Seller-Agent/commit/<sha>"}
+```
+
+The values are Docker build args (also exported as env):
+
+| Build arg / env | What |
+|---|---|
+| `BUILD_UPSTREAM_MAIN_SHA` | `git merge-base HEAD <upstream main>`: the upstream `main` commit this build contains |
+| `BUILD_UPSTREAM_MAIN_DATE` | That commit's committer date, ISO 8601 (`git show -s --format=%cI <sha>`) |
+| `BUILD_HEAD_SHA` | `git rev-parse HEAD` of the deployed branch |
+| `BUILD_BRANCH` | `git rev-parse --abbrev-ref HEAD` |
+
+Deploy with them from the repo root, on the branch you are deploying. This
+fetches upstream `main` by URL, so no extra remote is needed:
+
+```powershell
+git fetch -q https://github.com/IABTechLab/seller-agent.git main; $base = git merge-base HEAD FETCH_HEAD; fly deploy --ha=false --build-arg "BUILD_UPSTREAM_MAIN_SHA=$base" --build-arg "BUILD_UPSTREAM_MAIN_DATE=$(git show -s --format=%cI $base)" --build-arg "BUILD_HEAD_SHA=$(git rev-parse HEAD)" --build-arg "BUILD_BRANCH=$(git rev-parse --abbrev-ref HEAD)"
+```
+
+```bash
+git fetch -q https://github.com/IABTechLab/seller-agent.git main && BASE=$(git merge-base HEAD FETCH_HEAD) && fly deploy --ha=false --build-arg BUILD_UPSTREAM_MAIN_SHA=$BASE --build-arg BUILD_UPSTREAM_MAIN_DATE=$(git show -s --format=%cI $BASE) --build-arg BUILD_HEAD_SHA=$(git rev-parse HEAD) --build-arg BUILD_BRANCH=$(git rev-parse --abbrev-ref HEAD)
+```
+
+`head_url` points at this fork on GitHub, so push the deployed branch first or
+the link will 404. Plain `fly deploy --ha=false` still works; `/version` then
+returns `null`s and the buyer demo's badge says `unknown` for the seller.
+
 Watch it boot:
 
 ```powershell
@@ -156,6 +195,7 @@ Later boots say `Reusing existing sandbox API keys`.
 $base = "https://iab-seller-agenticape.fly.dev"
 
 Invoke-RestMethod "$base/health"                       # status: healthy
+Invoke-RestMethod "$base/version"                      # build identity (see step 5)
 (Invoke-RestMethod "$base/.well-known/agent.json").url  # https://iab-seller.agenticape.ai
 (Invoke-RestMethod "$base/products?limit=500").products | Select-Object product_id, name
 ```
@@ -301,7 +341,7 @@ in seconds, but an LLM crew run (if you enable one) could exceed that.
 | Shell into the machine | `fly ssh console` |
 | Show effective (mock-only) config | `fly ssh console -C "/app/infra/fly/entrypoint.sh check"` |
 | **Rotate API keys** (revokes all `sandbox-*` keys, writes a new `/data/keys.json`, no restart needed) | `fly ssh console -C "/app/infra/fly/entrypoint.sh rekey"`, then re-download `keys.json` (step 6) |
-| Redeploy after `git pull` | `fly deploy --ha=false` |
+| Redeploy after `git pull` | `fly deploy --ha=false` (add the build args from step 5 to keep `/version` current) |
 | Change the advertised URL | edit `SELLER_AGENT_URL` in `fly.toml` (must be `https://`), then `fly deploy --ha=false` |
 | More memory (if `fly logs` shows OOM) | `fly scale memory 1024` |
 | Keep it always on (no cold starts) | set `min_machines_running = 1` in `fly.toml`, then `fly deploy --ha=false` |

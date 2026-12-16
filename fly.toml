@@ -18,6 +18,8 @@ kill_timeout = "10s"
 
 [build]
   dockerfile = "infra/fly/Dockerfile"
+  # BUILD_UPSTREAM_MAIN_SHA / _DATE, BUILD_HEAD_SHA and BUILD_BRANCH (GET /version)
+  # come from `fly deploy --build-arg ...`; see docs/deploy-fly.md step 5.
 
 [env]
   # Advertised as `url` in /.well-known/agent.json. Must be https.
